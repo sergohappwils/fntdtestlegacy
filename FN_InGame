@@ -65,7 +65,8 @@ local LOADER_SETTINGS_BAK = ACCOUNTS_DIR .. "/loader_" .. ACCOUNT_ID .. ".json.b
 local INGAME_SETTINGS_FILE = ACCOUNTS_DIR .. "/ingame_" .. ACCOUNT_ID .. ".json"
 local INGAME_SETTINGS_BAK = ACCOUNTS_DIR .. "/ingame_" .. ACCOUNT_ID .. ".json.bak"
 local GUI_NAME = "FNTD_Alt_InGame_Hub"
-local DEFAULT_REPO_BASE = "https://raw.githubusercontent.com/YOUR_USERNAME/fntdscripts/main/"
+local DEFAULT_REPO_BASE = "https://raw.githubusercontent.com/sergohappwils/fntdtestlegacy/refs/heads/main/"
+local REMOTE_SCRIPT_NAME = "FN_InGame"
 
 -- Filesystem & JSON helpers (declared early for teleport / config guards)
 local function ensureDir(path)
@@ -146,11 +147,12 @@ end
 local function readLoaderSettings()
     local d = readJsonWithBackup(LOADER_SETTINGS_FILE, LOADER_SETTINGS_BAK) or {}
     local rawDelay = tonumber(d.loadDelaySec)
+    local savedRepo = (type(d.repoBase) == "string" and d.repoBase ~= "" and not d.repoBase:find("YOUR_USERNAME", 1, true)) and d.repoBase or nil
     return {
         autoExecute = (d.autoExecute ~= false),
         userUnloaded = (d.userUnloaded == true),
         loadDelaySec = math.clamp(math.floor((rawDelay or 4) + 0.5), 2, 45),
-        repoBase = (type(d.repoBase) == "string" and d.repoBase ~= "") and d.repoBase or (ENV.FNTD_ALT_REPO_BASE or DEFAULT_REPO_BASE),
+        repoBase = savedRepo or (ENV.FNTD_ALT_REPO_BASE or DEFAULT_REPO_BASE),
     }
 end
 
@@ -226,20 +228,18 @@ local function armTeleportReloadIfEnabled()
         '    genv.__ALT_TD_TELEPORT_CLAIMED_DM = game',
         '    local localPaths = { "DecompilerHub/fntdscripts/FNTD_Alt_InGame.txt", "fntdscripts/FNTD_Alt_InGame.txt", "FNTD_Alt_InGame.txt", "AltTD_Hub/cache/FNTD_Alt_InGame.txt" }',
         '    local src',
-        '    if isfile and readfile then',
+        '    local repo = (cfg and type(cfg.repoBase) == "string" and cfg.repoBase) or "' .. escapedRepo .. '"',
+        '    if repo:match("^https?://") and not repo:find("YOUR_USERNAME", 1, true) then',
+        '        local okH, body = pcall(function() return game:HttpGet(repo .. "' .. REMOTE_SCRIPT_NAME .. '?t=" .. tostring(os.time()), true) end)',
+        '        if okH and type(body) == "string" and #body > 128 and not body:match("^%s*<") then src = body end',
+        '    end',
+        '    if not src and isfile and readfile then',
         '        for _, p in ipairs(localPaths) do',
         '            local okE, ex = pcall(isfile, p)',
         '            if okE and ex then',
         '                local okR, raw = pcall(readfile, p)',
         '                if okR and type(raw) == "string" and #raw > 128 then src = raw break end',
         '            end',
-        '        end',
-        '    end',
-        '    if not src then',
-        '        local repo = (cfg and type(cfg.repoBase) == "string" and cfg.repoBase) or "' .. escapedRepo .. '"',
-        '        if repo:match("^https?://") and not repo:find("YOUR_USERNAME", 1, true) then',
-        '            local okH, body = pcall(function() return game:HttpGet(repo .. "FNTD_Alt_InGame.txt?t=" .. tostring(os.time()), true) end)',
-        '            if okH and type(body) == "string" and #body > 128 and not body:match("^%s*<") then src = body end',
         '        end',
         '    end',
         '    if src then',
