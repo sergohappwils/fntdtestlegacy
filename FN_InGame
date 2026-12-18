@@ -64,6 +64,8 @@ local LOADER_SETTINGS_FILE = ACCOUNTS_DIR .. "/loader_" .. ACCOUNT_ID .. ".json"
 local LOADER_SETTINGS_BAK = ACCOUNTS_DIR .. "/loader_" .. ACCOUNT_ID .. ".json.bak"
 local INGAME_SETTINGS_FILE = ACCOUNTS_DIR .. "/ingame_" .. ACCOUNT_ID .. ".json"
 local INGAME_SETTINGS_BAK = ACCOUNTS_DIR .. "/ingame_" .. ACCOUNT_ID .. ".json.bak"
+local SHARED_SETTINGS_FILE = HUB_DIR .. "/shared_settings.json"
+local SHARED_SETTINGS_BAK = HUB_DIR .. "/shared_settings.json.bak"
 local GUI_NAME = "FNTD_Alt_InGame_Hub"
 local DEFAULT_REPO_BASE = "https://raw.githubusercontent.com/sergohappwils/fntdtestlegacy/refs/heads/main/"
 local REMOTE_SCRIPT_NAME = "FN_InGame"
@@ -151,7 +153,7 @@ local function readLoaderSettings()
     return {
         autoExecute = (d.autoExecute ~= false),
         userUnloaded = (d.userUnloaded == true),
-        loadDelaySec = math.clamp(math.floor((rawDelay or 4) + 0.5), 2, 45),
+        loadDelaySec = math.clamp(math.floor((rawDelay or 6) + 0.5), 2, 45),
         repoBase = savedRepo or (ENV.FNTD_ALT_REPO_BASE or DEFAULT_REPO_BASE),
     }
 end
@@ -160,7 +162,7 @@ local function saveLoaderSettings(cfg)
     local payload = {
         autoExecute = (cfg.autoExecute == true),
         userUnloaded = (cfg.userUnloaded == true),
-        loadDelaySec = math.clamp(math.floor((tonumber(cfg.loadDelaySec) or 4) + 0.5), 2, 45),
+        loadDelaySec = math.clamp(math.floor((tonumber(cfg.loadDelaySec) or 6) + 0.5), 2, 45),
         repoBase = tostring(cfg.repoBase or DEFAULT_REPO_BASE),
     }
     ENV.__ALT_TD_AUTO_EXECUTE = payload.autoExecute
@@ -175,7 +177,7 @@ local function getQueueTeleportFn()
         or queueonteleport
 end
 
-local function armTeleportReloadIfEnabled()
+local function armTeleportReloadIfEnabled(forceQueue)
     local loaderCfg = readLoaderSettings()
     if loaderCfg.autoExecute ~= true or loaderCfg.userUnloaded == true then
         return false
@@ -184,7 +186,7 @@ local function armTeleportReloadIfEnabled()
     if type(qFn) ~= "function" then
         return false
     end
-    if ENV.__ALT_TD_TELEPORT_ARMED_DM == game then
+    if not forceQueue and ENV.__ALT_TD_TELEPORT_ARMED_DM == game then
         return true
     end
     ENV.__ALT_TD_TELEPORT_ARMED_DM = game
@@ -194,7 +196,7 @@ local function armTeleportReloadIfEnabled()
     for _, p in ipairs(LOCAL_SCRIPT_PATHS) do
         if p ~= (CACHE_DIR .. "/" .. SCRIPT_FILENAME) then
             local raw = safeReadFile(p)
-            if raw and #raw > 128 then
+            if raw and #raw > 1000 then
                 atomicWriteFile(CACHE_DIR .. "/" .. SCRIPT_FILENAME, raw)
                 break
             end
@@ -207,10 +209,14 @@ local function armTeleportReloadIfEnabled()
         '    if not game:IsLoaded() then pcall(function() game.Loaded:Wait() end) end',
         '    local Players = game:GetService("Players")',
         '    local HttpService = game:GetService("HttpService")',
+        '    local StarterGui = game:GetService("StarterGui")',
         '    local t0 = os.clock()',
-        '    while not Players.LocalPlayer and (os.clock() - t0) < 15 do task.wait(0.1) end',
+        '    while not Players.LocalPlayer and (os.clock() - t0) < 25 do task.wait(0.15) end',
         '    local lp = Players.LocalPlayer',
         '    if not lp then return end',
+        '    local pg = lp:FindFirstChildOfClass("PlayerGui")',
+        '    if not pg then pcall(function() pg = lp:WaitForChild("PlayerGui", 15) end) end',
+        '    task.wait(1.5)',
         '    local uid = tostring(lp.UserId)',
         '    local genv = (getgenv and getgenv()) or _G',
         '    local function readCfg(p)',
@@ -222,29 +228,61 @@ local function armTeleportReloadIfEnabled()
         '        local okJ, dec = pcall(HttpService.JSONDecode, HttpService, raw)',
         '        return (okJ and type(dec) == "table") and dec or nil',
         '    end',
+        '    local function cacheScript(body)',
+        '        if not writefile then return end',
+        '        pcall(function()',
+        '            if isfolder and makefolder then',
+        '                for _, d in ipairs({ "AltTD_Hub", "AltTD_Hub/cache" }) do',
+        '                    local okF, ex = pcall(isfolder, d)',
+        '                    if not (okF and ex) then pcall(makefolder, d) end',
+        '                end',
+        '            end',
+        '            local p = "AltTD_Hub/cache/FNTD_Alt_InGame.txt"',
+        '            local tmp = p .. "." .. uid .. ".tmp"',
+        '            pcall(writefile, tmp, body)',
+        '            pcall(writefile, p, body)',
+        '            if delfile then pcall(delfile, tmp) end',
+        '        end)',
+        '    end',
         '    local cfg = readCfg("AltTD_Hub/accounts/loader_" .. uid .. ".json") or readCfg("AltTD_Hub/accounts/loader_" .. uid .. ".json.bak")',
         '    if cfg and (cfg.autoExecute == false or cfg.userUnloaded == true) then return end',
         '    if genv.__ALT_TD_ACTIVE_DM == game or genv.__ALT_TD_TELEPORT_CLAIMED_DM == game then return end',
         '    genv.__ALT_TD_TELEPORT_CLAIMED_DM = game',
-        '    local localPaths = { "DecompilerHub/fntdscripts/FNTD_Alt_InGame.txt", "fntdscripts/FNTD_Alt_InGame.txt", "FNTD_Alt_InGame.txt", "AltTD_Hub/cache/FNTD_Alt_InGame.txt" }',
-        '    local src',
+        '    local localPaths = { "AltTD_Hub/cache/FNTD_Alt_InGame.txt", "DecompilerHub/fntdscripts/FNTD_Alt_InGame.txt", "fntdscripts/FNTD_Alt_InGame.txt", "FNTD_Alt_InGame.txt" }',
+        '    local compiledFn, srcBody',
         '    local repo = (cfg and type(cfg.repoBase) == "string" and cfg.repoBase) or "' .. escapedRepo .. '"',
         '    if repo:match("^https?://") and not repo:find("YOUR_USERNAME", 1, true) then',
-        '        local okH, body = pcall(function() return game:HttpGet(repo .. "' .. REMOTE_SCRIPT_NAME .. '?t=" .. tostring(os.time()), true) end)',
-        '        if okH and type(body) == "string" and #body > 128 and not body:match("^%s*<") then src = body end',
+        '        local delays = { 0, 1.0, 2.0, 3.0 }',
+        '        for attempt, dSec in ipairs(delays) do',
+        '            if dSec > 0 then task.wait(dSec) end',
+        '            local okH, body = pcall(function() return game:HttpGet(repo .. "' .. REMOTE_SCRIPT_NAME .. '?t=" .. tostring(os.time()) .. "_" .. tostring(attempt), true) end)',
+        '            if okH and type(body) == "string" and #body > 1000 and not body:match("^%s*<") then',
+        '                local fn = loadstring(body, "=FNTD_Alt_TP")',
+        '                if fn then compiledFn = fn srcBody = body cacheScript(body) break end',
+        '            end',
+        '        end',
         '    end',
-        '    if not src and isfile and readfile then',
+        '    if not compiledFn and isfile and readfile then',
         '        for _, p in ipairs(localPaths) do',
         '            local okE, ex = pcall(isfile, p)',
         '            if okE and ex then',
         '                local okR, raw = pcall(readfile, p)',
-        '                if okR and type(raw) == "string" and #raw > 128 then src = raw break end',
+        '                if okR and type(raw) == "string" and #raw > 1000 then',
+        '                    local fn = loadstring(raw, "=FNTD_Alt_Local")',
+        '                    if fn then compiledFn = fn srcBody = raw break end',
+        '                end',
         '            end',
         '        end',
         '    end',
-        '    if src then',
-        '        local fn = loadstring(src, "=FNTD_Alt_TP")',
-        '        if fn then fn() end',
+        '    if compiledFn then',
+        '        local okRun, runErr = pcall(compiledFn)',
+        '        if not okRun then',
+        '            genv.__ALT_TD_TELEPORT_CLAIMED_DM = nil',
+        '            pcall(function() StarterGui:SetCore("SendNotification", { Title = "FNTD Legacy", Text = "Load error: " .. tostring(runErr), Duration = 5 }) end)',
+        '        end',
+        '    else',
+        '        genv.__ALT_TD_TELEPORT_CLAIMED_DM = nil',
+        '        pcall(function() StarterGui:SetCore("SendNotification", { Title = "FNTD Legacy", Text = "Auto-execute failed to fetch script.", Duration = 5 }) end)',
         '    end',
         'end)',
     }, "\n")
@@ -283,11 +321,16 @@ if initialLoaderCfg.autoExecute then
 end
 
 if ENV.__ALT_TD_WAITED_DM ~= game and not HAD_PREV_HUB then
-    local waitSec = math.clamp(math.floor((tonumber(initialLoaderCfg.loadDelaySec) or 4) + 0.5), 2, 45)
+    local waitSec = math.clamp(math.floor((tonumber(initialLoaderCfg.loadDelaySec) or 6) + 0.5), 2, 45)
+    pcall(function()
+        if not LocalPlayer:FindFirstChildOfClass("PlayerGui") then
+            LocalPlayer:WaitForChild("PlayerGui", 12)
+        end
+    end)
     pcall(function()
         StarterGui:SetCore("SendNotification", {
-            Title = "Alt TD Macro Hub",
-            Text = "Loading in " .. tostring(waitSec) .. "s (" .. ACCOUNT_NAME .. ")...",
+            Title = "FNTD Legacy",
+            Text = "Waiting " .. tostring(waitSec) .. "s (" .. ACCOUNT_NAME .. ")...",
             Duration = 3,
         })
     end)
@@ -329,6 +372,8 @@ local Hub = {
     Threads = {},
     DestroyTargets = {},
     Logs = {},
+    UIControls = {},
+    LastSharedRev = 0,
 }
 ENV.FNTD_Alt_InGame = Hub
 
@@ -373,8 +418,9 @@ local UNIT_MATCH_MODES = {
 local SPEED_OPTIONS = { "Off", "1.5x" }
 local END_ACTIONS = { "None", "Play Again", "Return to Lobby" }
 
--- Per-Account Persistent Config (isolated by UserId!)
+-- Per-Account Persistent Config (macros always stay isolated per UserId!)
 local Config = {
+    SyncSettings = true,
     AutoVote = false,
     MapKey = "1",
     NightNum = 1,
@@ -400,7 +446,7 @@ local function loadInGameConfig()
     if not s then
         return
     end
-    local boolKeys = { "AutoVote", "AutoEndEnabled", "AutoPlayMacro", "SkipMissingUnits", "AllowPlacementFallbacks", "AutoLoadByMap", "AntiAFK" }
+    local boolKeys = { "SyncSettings", "AutoVote", "AutoEndEnabled", "AutoPlayMacro", "SkipMissingUnits", "AllowPlacementFallbacks", "AutoLoadByMap", "AntiAFK" }
     for _, k in ipairs(boolKeys) do
         if s[k] ~= nil then
             Config[k] = (s[k] == true)
@@ -443,11 +489,169 @@ local function loadInGameConfig()
     end
 end
 
-local function saveInGameConfig()
+local function publishSharedSettings()
+    if not Config.SyncSettings then
+        return
+    end
+    local prev = readJsonWithBackup(SHARED_SETTINGS_FILE, SHARED_SETTINGS_BAK) or {}
+    local nextRev = (tonumber(prev.rev) or Hub.LastSharedRev or 0) + 1
+    local lCfg = readLoaderSettings()
+    Hub.LastSharedRev = nextRev
+    writeJsonWithBackup(SHARED_SETTINGS_FILE, SHARED_SETTINGS_BAK, {
+        rev = nextRev,
+        by = ACCOUNT_ID,
+        AutoVote = Config.AutoVote,
+        MapKey = Config.MapKey,
+        NightNum = Config.NightNum,
+        DiffIdx = Config.DiffIdx,
+        TargetSpeed = Config.TargetSpeed,
+        AutoEndEnabled = Config.AutoEndEnabled,
+        AfterMatch = Config.AfterMatch,
+        EndDelaySec = Config.EndDelaySec,
+        TimingMode = Config.TimingMode,
+        AutoPlayMacro = Config.AutoPlayMacro,
+        UnitMatchMode = Config.UnitMatchMode,
+        SkipMissingUnits = Config.SkipMissingUnits,
+        AllowPlacementFallbacks = Config.AllowPlacementFallbacks,
+        AntiAFK = Config.AntiAFK,
+        autoExecute = lCfg.autoExecute,
+        loadDelaySec = lCfg.loadDelaySec,
+    })
+end
+
+local function saveInGameConfig(skipBroadcast)
     writeJsonWithBackup(INGAME_SETTINGS_FILE, INGAME_SETTINGS_BAK, Config)
+    if not skipBroadcast and Config.SyncSettings then
+        publishSharedSettings()
+    end
+end
+
+local function applySharedSettingsIfNewer(forceApply)
+    if not Config.SyncSettings then
+        return false
+    end
+    local d = readJsonWithBackup(SHARED_SETTINGS_FILE, SHARED_SETTINGS_BAK)
+    if not d or type(d.rev) ~= "number" then
+        return false
+    end
+    if not forceApply and (d.rev <= (Hub.LastSharedRev or 0) or tostring(d.by or "") == ACCOUNT_ID) then
+        return false
+    end
+    Hub.LastSharedRev = d.rev
+    local changed = false
+    for _, k in ipairs({ "AutoVote", "AutoEndEnabled", "AutoPlayMacro", "SkipMissingUnits", "AllowPlacementFallbacks", "AntiAFK" }) do
+        if type(d[k]) == "boolean" and Config[k] ~= d[k] then
+            Config[k] = d[k]
+            changed = true
+            if k == "AutoVote" and d[k] then
+                Hub.VotedRound = false
+                Hub.LastVoteSignature = nil
+            elseif k == "AutoPlayMacro" and d[k] then
+                Hub.AutoPlayAttemptedRound = false
+            elseif k == "AutoEndEnabled" then
+                Hub.MatchEndActed = false
+            end
+        end
+    end
+    if type(d.MapKey) == "string" and d.MapKey ~= "" and Config.MapKey ~= d.MapKey then
+        Config.MapKey = d.MapKey
+        Hub.VotedRound = false
+        Hub.LastVoteSignature = nil
+        changed = true
+    end
+    if type(d.NightNum) == "number" then
+        local nv = math.clamp(math.floor(d.NightNum), 1, 7)
+        if Config.NightNum ~= nv then
+            Config.NightNum = nv
+            Hub.VotedRound = false
+            Hub.LastVoteSignature = nil
+            changed = true
+        end
+    end
+    if type(d.DiffIdx) == "number" then
+        local dv = math.clamp(math.floor(d.DiffIdx), 1, 5)
+        if Config.DiffIdx ~= dv then
+            Config.DiffIdx = dv
+            Hub.VotedRound = false
+            Hub.LastVoteSignature = nil
+            changed = true
+        end
+    end
+    if (d.TargetSpeed == "Off" or d.TargetSpeed == "1.5x") and Config.TargetSpeed ~= d.TargetSpeed then
+        Config.TargetSpeed = d.TargetSpeed
+        Hub.SpeedCheckedRound = false
+        changed = true
+    end
+    if table.find(END_ACTIONS, d.AfterMatch) and Config.AfterMatch ~= d.AfterMatch then
+        Config.AfterMatch = d.AfterMatch
+        Hub.MatchEndActed = false
+        changed = true
+    end
+    if type(d.EndDelaySec) == "number" then
+        local ev = math.clamp(d.EndDelaySec, 0.5, 10.0)
+        if Config.EndDelaySec ~= ev then
+            Config.EndDelaySec = ev
+            changed = true
+        end
+    end
+    if type(d.TimingMode) == "string" and table.find(TIMING_MODES, d.TimingMode) and Config.TimingMode ~= d.TimingMode then
+        Config.TimingMode = d.TimingMode
+        changed = true
+    end
+    if type(d.UnitMatchMode) == "string" and table.find(UNIT_MATCH_MODES, d.UnitMatchMode) and Config.UnitMatchMode ~= d.UnitMatchMode then
+        Config.UnitMatchMode = d.UnitMatchMode
+        changed = true
+    end
+    if type(d.autoExecute) == "boolean" or type(d.loadDelaySec) == "number" then
+        local lCfg = readLoaderSettings()
+        local lChanged = false
+        if type(d.autoExecute) == "boolean" and lCfg.autoExecute ~= d.autoExecute then
+            lCfg.autoExecute = d.autoExecute
+            lChanged = true
+        end
+        if type(d.loadDelaySec) == "number" then
+            local lv = math.clamp(math.floor(d.loadDelaySec + 0.5), 2, 45)
+            if lCfg.loadDelaySec ~= lv then
+                lCfg.loadDelaySec = lv
+                lChanged = true
+            end
+        end
+        if lChanged then
+            saveLoaderSettings(lCfg)
+            if lCfg.autoExecute then
+                armTeleportReloadIfEnabled(true)
+            end
+            changed = true
+        end
+    end
+    if changed then
+        saveInGameConfig(true)
+        local c = Hub.UIControls
+        local lCfg = readLoaderSettings()
+        if c.AutoVote then c.AutoVote.SetState(Config.AutoVote) end
+        if c.MapKey then c.MapKey.SetValue(Config.MapKey) end
+        if c.NightNum then c.NightNum.SetValue(Config.NightNum) end
+        if c.DiffIdx then c.DiffIdx.SetValue(Config.DiffIdx) end
+        if c.TargetSpeed then c.TargetSpeed.SetValue(Config.TargetSpeed) end
+        if c.AutoEndEnabled then c.AutoEndEnabled.SetState(Config.AutoEndEnabled) end
+        if c.AfterMatch then c.AfterMatch.SetValue(Config.AfterMatch) end
+        if c.EndDelaySec then c.EndDelaySec.SetValue(Config.EndDelaySec) end
+        if c.TimingMode then c.TimingMode.SetValue(Config.TimingMode) end
+        if c.AutoPlayMacro then c.AutoPlayMacro.SetState(Config.AutoPlayMacro) end
+        if c.UnitMatchMode then c.UnitMatchMode.SetValue(Config.UnitMatchMode) end
+        if c.SkipMissingUnits then c.SkipMissingUnits.SetState(Config.SkipMissingUnits) end
+        if c.AllowPlacementFallbacks then c.AllowPlacementFallbacks.SetState(Config.AllowPlacementFallbacks) end
+        if c.AntiAFK then c.AntiAFK.SetState(Config.AntiAFK) end
+        if c.AutoExecute then c.AutoExecute.SetState(lCfg.autoExecute) end
+        if c.LoadDelaySec then c.LoadDelaySec.SetValue(lCfg.loadDelaySec) end
+    end
+    return changed
 end
 
 loadInGameConfig()
+if Config.SyncSettings then
+    applySharedSettingsIfNewer(true)
+end
 Hub.LoadedMacroName = Config.LastMacroName
 
 -- Dynamic Game Modules & Remotes Lookup (Game_101431280897474 layout)
@@ -1123,7 +1327,7 @@ local function saveMacroToDisk(name)
     local cleanName = sanitizeMacroName(name)
     Hub.LoadedMacroName = cleanName
     Config.LastMacroName = cleanName
-    saveInGameConfig()
+    saveInGameConfig(true)
 
     local payload = {
         version = 1,
@@ -1134,12 +1338,12 @@ local function saveMacroToDisk(name)
     }
     local ok, encoded = pcall(HttpService.JSONEncode, HttpService, payload)
     if not ok then
-        addLog("Failed to encode macro JSON.")
+        addLog("Failed to encode macro.")
         return false
     end
     local wrote = atomicWriteFile(macroPath(cleanName), encoded)
     if wrote then
-        addLog(string.format("Saved '%s' (%d steps) [Acct: %s].", cleanName, #Hub.MacroSteps, ACCOUNT_NAME))
+        addLog(string.format("Saved '%s' (%d steps)", cleanName, #Hub.MacroSteps))
         uiRefreshMacroList()
         uiRefreshStatus()
     end
@@ -1151,20 +1355,20 @@ local function loadMacroFromDisk(name, silentIfMissing)
     local raw = safeReadFile(macroPath(cleanName))
     if not raw then
         if not silentIfMissing then
-            addLog("Macro file not found: " .. cleanName)
+            addLog("Not found: " .. cleanName)
         end
         return false
     end
     local ok, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
     if not ok or type(decoded) ~= "table" or type(decoded.steps) ~= "table" then
-        addLog("Corrupt macro JSON: " .. cleanName)
+        addLog("Invalid file: " .. cleanName)
         return false
     end
     Hub.LoadedMacroName = cleanName
     Config.LastMacroName = cleanName
     Hub.MacroSteps = decoded.steps
-    saveInGameConfig()
-    addLog(string.format("Loaded '%s' (%d steps) -> Acct %s.", cleanName, #Hub.MacroSteps, ACCOUNT_NAME))
+    saveInGameConfig(true)
+    addLog(string.format("Loaded '%s' (%d steps)", cleanName, #Hub.MacroSteps))
     uiRefreshSteps()
     uiRefreshStatus()
     return true
@@ -1975,7 +2179,7 @@ local function triggerMatchEndAction(immediate)
         task.wait(delaySec)
 
         if isAlive() and Hub.MatchEnded and Config.AutoEndEnabled and Config.AfterMatch ~= "None" and Config.AfterMatch ~= "Off" then
-            armTeleportReloadIfEnabled()
+            armTeleportReloadIfEnabled(true)
             resolveGameDeps(0)
             local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
             local completedGui = pg and pg:FindFirstChild("Completed")
@@ -2082,18 +2286,18 @@ local UI = {
 
 local function initUI()
 local C = {
-    Bg = Color3.fromRGB(16, 18, 25),
-    Top = Color3.fromRGB(22, 25, 34),
-    Card = Color3.fromRGB(23, 27, 37),
-    Row = Color3.fromRGB(30, 35, 48),
-    Stroke = Color3.fromRGB(46, 54, 74),
-    Text = Color3.fromRGB(236, 240, 248),
-    Sub = Color3.fromRGB(148, 160, 184),
-    Muted = Color3.fromRGB(108, 120, 144),
-    Accent = Color3.fromRGB(59, 130, 246),
-    Green = Color3.fromRGB(34, 197, 94),
-    Red = Color3.fromRGB(239, 68, 68),
-    Amber = Color3.fromRGB(245, 158, 11),
+    Bg = Color3.fromRGB(14, 15, 19),
+    Top = Color3.fromRGB(20, 22, 27),
+    Card = Color3.fromRGB(21, 24, 30),
+    Row = Color3.fromRGB(28, 31, 39),
+    Stroke = Color3.fromRGB(43, 48, 60),
+    Text = Color3.fromRGB(234, 236, 242),
+    Sub = Color3.fromRGB(145, 152, 168),
+    Muted = Color3.fromRGB(98, 105, 120),
+    Accent = Color3.fromRGB(88, 148, 245),
+    Green = Color3.fromRGB(44, 182, 125),
+    Red = Color3.fromRGB(220, 82, 82),
+    Amber = Color3.fromRGB(224, 164, 68),
 }
 
 local function addCorner(obj, r)
@@ -2275,7 +2479,7 @@ local function buildWindow()
     else
         Config.WindowX = defX
         Config.WindowY = defY
-        saveInGameConfig()
+        saveInGameConfig(true)
     end
 
     local MainFrame = Instance.new("Frame")
@@ -2298,7 +2502,7 @@ local function buildWindow()
     MiniPill.TextColor3 = C.Text
     MiniPill.Font = Enum.Font.GothamMedium
     MiniPill.TextSize = 12
-    MiniPill.Text = "Alt TD • Idle"
+    MiniPill.Text = "FNTD Legacy  |  Idle"
     MiniPill.Visible = false
     MiniPill.AutoButtonColor = false
     MiniPill.Parent = ScreenGui
@@ -2329,24 +2533,24 @@ local function buildWindow()
     HeaderLine.Parent = Header
 
     local TitleLabel = Instance.new("TextLabel")
-    TitleLabel.Size = UDim2.new(0, 145, 1, 0)
+    TitleLabel.Size = UDim2.new(0, 112, 1, 0)
     TitleLabel.Position = UDim2.fromOffset(12, 0)
     TitleLabel.BackgroundTransparency = 1
     TitleLabel.Font = Enum.Font.GothamBold
     TitleLabel.TextSize = 13
     TitleLabel.TextColor3 = C.Text
     TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
-    TitleLabel.Text = "Alt TD • Macro Hub"
+    TitleLabel.Text = "FNTD Legacy"
     TitleLabel.Parent = Header
 
     local LivePillLabel = Instance.new("TextLabel")
-    LivePillLabel.Size = UDim2.new(1, -272, 0, 22)
-    LivePillLabel.Position = UDim2.new(0, 158, 0.5, -11)
+    LivePillLabel.Size = UDim2.new(1, -238, 0, 22)
+    LivePillLabel.Position = UDim2.new(0, 124, 0.5, -11)
     LivePillLabel.BackgroundColor3 = C.Row
-    LivePillLabel.Font = Enum.Font.GothamBold
+    LivePillLabel.Font = Enum.Font.GothamMedium
     LivePillLabel.TextSize = 11
     LivePillLabel.TextColor3 = C.Sub
-    LivePillLabel.Text = "W 0/15 • 1x • $0"
+    LivePillLabel.Text = "W0/15  |  1x  |  $0"
     LivePillLabel.Parent = Header
     addCorner(LivePillLabel, 11)
     addStroke(LivePillLabel, C.Stroke, 1)
@@ -2384,7 +2588,7 @@ local function buildWindow()
         MainFrame.Position = UDim2.fromOffset(cx, cy)
         Config.WindowX = cx
         Config.WindowY = cy
-        saveInGameConfig()
+        saveInGameConfig(true)
     end)
 
     trackConn(MinBtn.MouseButton1Click:Connect(function()
@@ -2427,11 +2631,12 @@ local function buildWindow()
     FooterLabel.TextColor3 = C.Sub
     FooterLabel.TextXAlignment = Enum.TextXAlignment.Left
     FooterLabel.TextTruncate = Enum.TextTruncate.AtEnd
-    FooterLabel.Text = "Ready (" .. ACCOUNT_NAME .. " | ID " .. ACCOUNT_ID .. ")"
+    FooterLabel.Text = ACCOUNT_NAME .. "  |  Ready"
     FooterLabel.Parent = Footer
     UI.FooterLabel = FooterLabel
 
     local TabButtons = {}
+    local TabBars = {}
     local function switchTab(tabName)
         Hub.ActiveTab = tabName
         for name, page in pairs(UI.Pages) do
@@ -2439,11 +2644,13 @@ local function buildWindow()
         end
         for name, btn in pairs(TabButtons) do
             if name == tabName then
-                btn.BackgroundColor3 = C.Accent
-                btn.TextColor3 = Color3.new(1, 1, 1)
+                btn.BackgroundColor3 = C.Row
+                btn.TextColor3 = C.Text
+                if TabBars[name] then TabBars[name].Visible = true end
             else
-                btn.BackgroundColor3 = C.Card
-                btn.TextColor3 = C.Sub
+                btn.BackgroundColor3 = C.Top
+                btn.TextColor3 = C.Muted
+                if TabBars[name] then TabBars[name].Visible = false end
             end
         end
     end
@@ -2451,15 +2658,27 @@ local function buildWindow()
     for _, name in ipairs({ "Macro", "Match", "Configs" }) do
         local btn = Instance.new("TextButton")
         btn.Size = UDim2.new(1 / 3, -4, 1, 0)
-        btn.BackgroundColor3 = C.Card
-        btn.Font = Enum.Font.GothamBold
+        btn.BackgroundColor3 = C.Top
+        btn.Font = Enum.Font.GothamSemibold
         btn.TextSize = 12
         btn.Text = name
-        btn.TextColor3 = C.Sub
+        btn.TextColor3 = C.Muted
+        btn.AutoButtonColor = false
         btn.Parent = TabBar
         addCorner(btn, 6)
         addStroke(btn, C.Stroke, 1)
         TabButtons[name] = btn
+
+        local bar = Instance.new("Frame")
+        bar.Size = UDim2.new(0.55, 0, 0, 2)
+        bar.AnchorPoint = Vector2.new(0.5, 1)
+        bar.Position = UDim2.new(0.5, 0, 1, -2)
+        bar.BackgroundColor3 = C.Accent
+        bar.BorderSizePixel = 0
+        bar.Visible = false
+        bar.Parent = btn
+        addCorner(bar, 1)
+        TabBars[name] = bar
 
         local page = Instance.new("ScrollingFrame")
         page.Name = name .. "Page"
@@ -2567,7 +2786,7 @@ local function addCheckRow(parent, labelText, initialState, onChanged, accentCol
             box.BackgroundColor3 = activeCol
             boxStroke.Color = activeCol
             mark.Text = "✓"
-            st.Color = Color3.fromRGB(56, 72, 98)
+            st.Color = Color3.fromRGB(62, 70, 86)
         else
             box.BackgroundColor3 = C.Bg
             boxStroke.Color = C.Stroke
@@ -2643,7 +2862,18 @@ local function addCycleRow(parent, labelText, items, getLabelFn, matchFn, onSele
         end
     end))
 
-    return btn
+    return {
+        Button = btn,
+        SetValue = function(targetVal)
+            for i, item in ipairs(items) do
+                if (type(item) == "table" and (item.Key == targetVal or item.Id == targetVal)) or item == targetVal then
+                    idx = i
+                    btn.Text = getLabelFn(item)
+                    return
+                end
+            end
+        end,
+    }
 end
 
 local function addStepperRow(parent, labelText, minVal, maxVal, stepVal, initialVal, formatFn, onChanged)
@@ -2712,6 +2942,13 @@ local function addStepperRow(parent, labelText, minVal, maxVal, stepVal, initial
 
     trackConn(minus.MouseButton1Click:Connect(function() setVal(val - stepVal) end))
     trackConn(plus.MouseButton1Click:Connect(function() setVal(val + stepVal) end))
+
+    return {
+        SetValue = function(nv)
+            val = math.clamp(math.floor(nv * 100 + 0.5) / 100, minVal, maxVal)
+            read.Text = formatFn(val)
+        end,
+    }
 end
 
 local function addTextInputRow(parent, labelText, placeholder, initialText, onChanged)
@@ -2854,20 +3091,30 @@ local function addSliderRow(parent, labelText, minVal, maxVal, initialVal, forma
             dragging = false
         end
     end))
+
+    return {
+        SetValue = function(nv)
+            val = math.clamp(math.floor((tonumber(nv) or minVal) + 0.5), minVal, maxVal)
+            local r2 = (val - minVal) / math.max(1, maxVal - minVal)
+            fill.Size = UDim2.fromScale(r2, 1)
+            knob.Position = UDim2.fromScale(r2, 0.5)
+            read.Text = formatFn(val)
+        end,
+    }
 end
 
 -- ==================== TAB 1: MACRO ====================
 local function buildMacroTab(MacroPage)
-local MacroCtrlCard = createCard(MacroPage, "Macro Control (" .. ACCOUNT_NAME .. ")")
+local MacroCtrlCard = createCard(MacroPage, "Macro")
 
 local MacroInfoLabel = Instance.new("TextLabel")
 MacroInfoLabel.Size = UDim2.new(1, 0, 0, 18)
 MacroInfoLabel.BackgroundTransparency = 1
-MacroInfoLabel.Font = Enum.Font.GothamBold
+MacroInfoLabel.Font = Enum.Font.GothamMedium
 MacroInfoLabel.TextSize = 12
 MacroInfoLabel.TextColor3 = C.Text
 MacroInfoLabel.TextXAlignment = Enum.TextXAlignment.Left
-MacroInfoLabel.Text = "Macro: " .. Hub.LoadedMacroName .. " (0 steps) • Idle"
+MacroInfoLabel.Text = Hub.LoadedMacroName .. "  |  0 steps  |  Idle"
 MacroInfoLabel.Parent = MacroCtrlCard
 UI.MacroInfoLabel = MacroInfoLabel
 
@@ -2887,7 +3134,7 @@ PlayBtn.BackgroundColor3 = Color3.fromRGB(22, 101, 52)
 PlayBtn.Font = Enum.Font.GothamBold
 PlayBtn.TextSize = 12
 PlayBtn.TextColor3 = Color3.new(1, 1, 1)
-PlayBtn.Text = "Play Macro"
+PlayBtn.Text = "Play"
 PlayBtn.Parent = MacroBtnRow
 addCorner(PlayBtn, 6)
 addStroke(PlayBtn, C.Green, 1)
@@ -2955,32 +3202,32 @@ trackConn(ClearBtn.MouseButton1Click:Connect(function()
     uiRefreshStatus()
 end))
 
-local MacroOptsCard = createCard(MacroPage, "Playback Timing & Placement")
+local MacroOptsCard = createCard(MacroPage, "Playback")
 
-addCycleRow(MacroOptsCard, "Timing Mode", TIMING_MODES, function(v)
+Hub.UIControls.TimingMode = addCycleRow(MacroOptsCard, "Timing", TIMING_MODES, function(v)
     return v
 end, function(v)
     return v == Config.TimingMode
 end, function(v)
     Config.TimingMode = v
     saveInGameConfig()
-    addLog("Timing Mode -> " .. v)
+    addLog("Timing -> " .. v)
 end)
 
-addCheckRow(MacroOptsCard, "Auto-Play Macro on Match Start", Config.AutoPlayMacro, function(state)
+Hub.UIControls.AutoPlayMacro = addCheckRow(MacroOptsCard, "Auto Play", Config.AutoPlayMacro, function(state)
     Config.AutoPlayMacro = state
     saveInGameConfig()
     if state then
         Hub.AutoPlayAttemptedRound = false
         if isMatchActive() and #Hub.MacroSteps > 0 and not Hub.Playing and not Hub.Recording then
             Hub.AutoPlayAttemptedRound = true
-            addLog("Auto-Play enabled mid-match — starting macro.")
+            addLog("Starting macro...")
             startPlayback()
         end
     end
 end, C.Green)
 
-addCycleRow(MacroOptsCard, "Unit Resolution", UNIT_MATCH_MODES, function(v)
+Hub.UIControls.UnitMatchMode = addCycleRow(MacroOptsCard, "Unit Match", UNIT_MATCH_MODES, function(v)
     return v
 end, function(v)
     return v == Config.UnitMatchMode
@@ -2989,18 +3236,18 @@ end, function(v)
     saveInGameConfig()
 end)
 
-addCheckRow(MacroOptsCard, "Skip Steps If Unit Not Equipped", Config.SkipMissingUnits, function(state)
+Hub.UIControls.SkipMissingUnits = addCheckRow(MacroOptsCard, "Skip Missing", Config.SkipMissingUnits, function(state)
     Config.SkipMissingUnits = state
     saveInGameConfig()
 end, C.Accent)
 
-addCheckRow(MacroOptsCard, "Use Nearby / Fallback Placement", Config.AllowPlacementFallbacks, function(state)
+Hub.UIControls.AllowPlacementFallbacks = addCheckRow(MacroOptsCard, "Nearby Fallback", Config.AllowPlacementFallbacks, function(state)
     Config.AllowPlacementFallbacks = state
     saveInGameConfig()
-    addLog("Placement Fallbacks -> " .. (state and "ENABLED" or "DISABLED (Exact Spot Only)"))
+    addLog("Fallback -> " .. (state and "On" or "Off"))
 end, C.Amber)
 
-local UnitActionsCard = createCard(MacroPage, "Quick Unit Actions")
+local UnitActionsCard = createCard(MacroPage, "Units")
 local QuickUnitRow = Instance.new("Frame")
 QuickUnitRow.Size = UDim2.new(1, 0, 0, 28)
 QuickUnitRow.BackgroundTransparency = 1
@@ -3017,7 +3264,7 @@ UpgradeAllBtn.BackgroundColor3 = C.Row
 UpgradeAllBtn.Font = Enum.Font.GothamBold
 UpgradeAllBtn.TextSize = 11
 UpgradeAllBtn.TextColor3 = C.Text
-UpgradeAllBtn.Text = "Upgrade All Units"
+UpgradeAllBtn.Text = "Upgrade All"
 UpgradeAllBtn.Parent = QuickUnitRow
 addCorner(UpgradeAllBtn, 5)
 addStroke(UpgradeAllBtn, C.Stroke, 1)
@@ -3028,7 +3275,7 @@ SellAllBtn.BackgroundColor3 = C.Row
 SellAllBtn.Font = Enum.Font.GothamBold
 SellAllBtn.TextSize = 11
 SellAllBtn.TextColor3 = Color3.fromRGB(252, 165, 165)
-SellAllBtn.Text = "Sell All My Units"
+SellAllBtn.Text = "Sell All"
 SellAllBtn.Parent = QuickUnitRow
 addCorner(SellAllBtn, 5)
 addStroke(SellAllBtn, Color3.fromRGB(127, 45, 50), 1)
@@ -3071,7 +3318,7 @@ trackConn(SellAllBtn.MouseButton1Click:Connect(function()
     addLog("Sold " .. tostring(count) .. " owned units.")
 end))
 
-local StepsCard = createCard(MacroPage, "Macro Steps (Top 60 Shown)")
+local StepsCard = createCard(MacroPage, "Steps")
 local StepsList = Instance.new("ScrollingFrame")
 StepsList.Size = UDim2.new(1, 0, 0, 145)
 StepsList.BackgroundColor3 = C.Bg
@@ -3113,7 +3360,7 @@ uiRefreshSteps = function()
         empty.Font = Enum.Font.Gotham
         empty.TextSize = 11
         empty.TextColor3 = C.Muted
-        empty.Text = "No steps yet. Press Record or Load a saved file."
+        empty.Text = "No steps recorded"
         empty.Parent = StepsList
         return
     end
@@ -3210,9 +3457,9 @@ local DIFF_OPTIONS = {
     { Label = "Nightmare (5)", Id = 5 },
 }
 
-local VoteCard = createCard(MatchPage, "Map / Mode / Difficulty Vote")
+local VoteCard = createCard(MatchPage, "Vote")
 
-addCheckRow(VoteCard, "Auto-Vote on Map Selection", Config.AutoVote, function(state)
+Hub.UIControls.AutoVote = addCheckRow(VoteCard, "Auto Vote", Config.AutoVote, function(state)
     Config.AutoVote = state
     saveInGameConfig()
     if state then
@@ -3226,7 +3473,7 @@ addCheckRow(VoteCard, "Auto-Vote on Map Selection", Config.AutoVote, function(st
     end
 end, C.Green)
 
-addCycleRow(VoteCard, "Map / Event", MAP_OPTIONS, function(item)
+Hub.UIControls.MapKey = addCycleRow(VoteCard, "Map", MAP_OPTIONS, function(item)
     return item.Label
 end, function(item)
     return item.Key == Config.MapKey
@@ -3242,7 +3489,7 @@ end, function(item)
     end
 end)
 
-addStepperRow(VoteCard, "Night / Endless Act", 1, 6, 1, Config.NightNum, function(v)
+Hub.UIControls.NightNum = addStepperRow(VoteCard, "Night", 1, 6, 1, Config.NightNum, function(v)
     return "Night " .. tostring(math.floor(v))
 end, function(v)
     Config.NightNum = math.floor(v)
@@ -3256,7 +3503,7 @@ end, function(v)
     end
 end)
 
-addCycleRow(VoteCard, "Difficulty Mode", DIFF_OPTIONS, function(item)
+Hub.UIControls.DiffIdx = addCycleRow(VoteCard, "Difficulty", DIFF_OPTIONS, function(item)
     return item.Label
 end, function(item)
     return item.Id == Config.DiffIdx
@@ -3274,11 +3521,11 @@ end)
 
 local VoteNowBtn = Instance.new("TextButton")
 VoteNowBtn.Size = UDim2.new(1, 0, 0, 28)
-VoteNowBtn.BackgroundColor3 = Color3.fromRGB(30, 58, 108)
-VoteNowBtn.Font = Enum.Font.GothamBold
+VoteNowBtn.BackgroundColor3 = Color3.fromRGB(36, 56, 92)
+VoteNowBtn.Font = Enum.Font.GothamSemibold
 VoteNowBtn.TextSize = 12
 VoteNowBtn.TextColor3 = Color3.new(1, 1, 1)
-VoteNowBtn.Text = "Cast Vote Now"
+VoteNowBtn.Text = "Vote Now"
 VoteNowBtn.Parent = VoteCard
 addCorner(VoteNowBtn, 6)
 addStroke(VoteNowBtn, C.Accent, 1)
@@ -3289,8 +3536,8 @@ trackConn(VoteNowBtn.MouseButton1Click:Connect(function()
     end
 end))
 
-local SpeedCard = createCard(MatchPage, "Game Speed")
-addCycleRow(SpeedCard, "Target Game Speed", SPEED_OPTIONS, function(v)
+local SpeedCard = createCard(MatchPage, "Speed")
+Hub.UIControls.TargetSpeed = addCycleRow(SpeedCard, "Speed", SPEED_OPTIONS, function(v)
     return v
 end, function(v)
     return v == Config.TargetSpeed
@@ -3300,12 +3547,12 @@ end, function(v)
     saveInGameConfig()
 end)
 
-local EndCard = createCard(MatchPage, "Match End (Play Again / Lobby)")
+local EndCard = createCard(MatchPage, "Match End")
 
-addCheckRow(EndCard, "Enable After Match Action", Config.AutoEndEnabled, function(state)
+Hub.UIControls.AutoEndEnabled = addCheckRow(EndCard, "Auto End", Config.AutoEndEnabled, function(state)
     Config.AutoEndEnabled = state
     saveInGameConfig()
-    addLog("After Match Action -> " .. (state and ("ENABLED (" .. Config.AfterMatch .. ")") or "DISABLED"))
+    addLog("Auto End -> " .. (state and Config.AfterMatch or "Off"))
     Hub.MatchEndActed = false
     if state and Config.AfterMatch ~= "None" and Hub.MatchEnded and not Hub.MatchEndHandling then
         triggerMatchEndAction(true)
@@ -3330,7 +3577,7 @@ do
     lbl.TextSize = 12
     lbl.TextColor3 = C.Text
     lbl.TextXAlignment = Enum.TextXAlignment.Left
-    lbl.Text = "After Match Mode"
+    lbl.Text = "Action"
     lbl.Parent = row
 
     local prevBtn = Instance.new("TextButton")
@@ -3376,7 +3623,7 @@ do
         Config.AfterMatch = chosen
         saveInGameConfig()
         Hub.MatchEndActed = false
-        addLog("After Match Mode -> " .. chosen)
+        addLog("Action -> " .. chosen)
         if Config.AutoEndEnabled and chosen ~= "None" and Hub.MatchEnded and not Hub.MatchEndHandling then
             triggerMatchEndAction(true)
         end
@@ -3384,9 +3631,19 @@ do
     trackConn(prevBtn.MouseButton1Click:Connect(function() stepEndMode(-1) end))
     trackConn(nextBtn.MouseButton1Click:Connect(function() stepEndMode(1) end))
     trackConn(valLbl.MouseButton1Click:Connect(function() stepEndMode(1) end))
+
+    Hub.UIControls.AfterMatch = {
+        SetValue = function(v)
+            local found = table.find(END_ACTIONS, v)
+            if found then
+                optIdx = found
+                valLbl.Text = END_ACTIONS[optIdx]
+            end
+        end,
+    }
 end
 
-addStepperRow(EndCard, "End Action Delay", 0.5, 10.0, 0.5, Config.EndDelaySec, function(v)
+Hub.UIControls.EndDelaySec = addStepperRow(EndCard, "Delay", 0.5, 10.0, 0.5, Config.EndDelaySec, function(v)
     return string.format("%.1fs", v)
 end, function(v)
     Config.EndDelaySec = v
@@ -3396,21 +3653,44 @@ end
 
 -- ==================== TAB 3: CONFIGS & LOGS ====================
 local function buildConfigsTab(ConfigsPage)
-local AcctCard = createCard(ConfigsPage, "Account Isolation (Multi-Account)")
+local AcctCard = createCard(ConfigsPage, "Account")
 local AcctLabel = Instance.new("TextLabel")
-AcctLabel.Size = UDim2.new(1, 0, 0, 22)
+AcctLabel.Size = UDim2.new(1, 0, 0, 24)
 AcctLabel.BackgroundColor3 = C.Row
-AcctLabel.Font = Enum.Font.GothamBold
+AcctLabel.Font = Enum.Font.GothamMedium
 AcctLabel.TextSize = 11
 AcctLabel.TextColor3 = C.Green
-AcctLabel.Text = "  " .. ACCOUNT_NAME .. " (ID " .. ACCOUNT_ID .. ") -> Separate JSON"
+AcctLabel.Text = "  " .. ACCOUNT_NAME .. "  (" .. ACCOUNT_ID .. ")"
 AcctLabel.TextXAlignment = Enum.TextXAlignment.Left
 AcctLabel.Parent = AcctCard
 addCorner(AcctLabel, 5)
 addStroke(AcctLabel, C.Stroke, 1)
 
-local FilesCard = createCard(ConfigsPage, "Saved Macro Files (AltTD_Hub/Macros)")
-local MacroNameBox = addTextInputRow(FilesCard, "Macro Name", "e.g. Macro1", Hub.LoadedMacroName, function(txt)
+addCheckRow(AcctCard, "Sync Settings", Config.SyncSettings, function(state)
+    Config.SyncSettings = state
+    saveInGameConfig(true)
+    if state then
+        if not applySharedSettingsIfNewer(true) then
+            publishSharedSettings()
+        end
+        addLog("Sync Settings -> On (macros stay separate)")
+    else
+        addLog("Sync Settings -> Off")
+    end
+end, C.Accent)
+
+local SyncHint = Instance.new("TextLabel")
+SyncHint.Size = UDim2.new(1, 0, 0, 14)
+SyncHint.BackgroundTransparency = 1
+SyncHint.Font = Enum.Font.Gotham
+SyncHint.TextSize = 10
+SyncHint.TextColor3 = C.Muted
+SyncHint.TextXAlignment = Enum.TextXAlignment.Left
+SyncHint.Text = "  Mirrors toggles to other open accounts. Macros stay per-account."
+SyncHint.Parent = AcctCard
+
+local FilesCard = createCard(ConfigsPage, "Macros")
+local MacroNameBox = addTextInputRow(FilesCard, "Name", "Macro1", Hub.LoadedMacroName, function(txt)
     Hub.LoadedMacroName = sanitizeMacroName(txt)
 end)
 UI.MacroNameBox = MacroNameBox
@@ -3426,14 +3706,14 @@ FileBtnLay.Padding = UDim.new(0, 6)
 FileBtnLay.Parent = FileBtnRow
 
 for _, bDef in ipairs({
-    { Label = "Save Current", Col = Color3.fromRGB(22, 101, 52), Fn = function() saveMacroToDisk(MacroNameBox.Text) end },
-    { Label = "Load Named", Col = C.Row, Fn = function() loadMacroFromDisk(MacroNameBox.Text, false) end },
-    { Label = "Refresh List", Col = C.Row, Fn = function() uiRefreshMacroList() end },
+    { Label = "Save", Col = Color3.fromRGB(28, 108, 74), Fn = function() saveMacroToDisk(MacroNameBox.Text) end },
+    { Label = "Load", Col = C.Row, Fn = function() loadMacroFromDisk(MacroNameBox.Text, false) end },
+    { Label = "Refresh", Col = C.Row, Fn = function() uiRefreshMacroList() end },
 }) do
     local b = Instance.new("TextButton")
     b.Size = UDim2.new(1 / 3, -4, 1, 0)
     b.BackgroundColor3 = bDef.Col
-    b.Font = Enum.Font.GothamBold
+    b.Font = Enum.Font.GothamSemibold
     b.TextSize = 11
     b.TextColor3 = Color3.new(1, 1, 1)
     b.Text = bDef.Label
@@ -3443,9 +3723,9 @@ for _, bDef in ipairs({
     trackConn(b.MouseButton1Click:Connect(bDef.Fn))
 end
 
-addCheckRow(FilesCard, "Auto-Load Macro Matching Map/Night", Config.AutoLoadByMap, function(state)
+addCheckRow(FilesCard, "Auto-Load by Map", Config.AutoLoadByMap, function(state)
     Config.AutoLoadByMap = state
-    saveInGameConfig()
+    saveInGameConfig(true)
 end, C.Accent)
 
 local FilesList = Instance.new("ScrollingFrame")
@@ -3489,7 +3769,7 @@ uiRefreshMacroList = function()
         empty.Font = Enum.Font.Gotham
         empty.TextSize = 11
         empty.TextColor3 = C.Muted
-        empty.Text = "No saved macro files in AltTD_Hub/Macros/"
+        empty.Text = "No saved macros"
         empty.Parent = FilesList
         return
     end
@@ -3547,35 +3827,41 @@ uiRefreshMacroList = function()
     end
 end
 
-local SysCard = createCard(ConfigsPage, "Auto-Execute & System (Per Account)")
+local SysCard = createCard(ConfigsPage, "System")
 
-addCheckRow(SysCard, "Auto-Execute on Teleport / Play Again", initialLoaderCfg.autoExecute, function(state)
+Hub.UIControls.AutoExecute = addCheckRow(SysCard, "Auto Execute", initialLoaderCfg.autoExecute, function(state)
     local cfg = readLoaderSettings()
     cfg.autoExecute = state
     saveLoaderSettings(cfg)
+    if Config.SyncSettings then
+        publishSharedSettings()
+    end
     if state then
-        armTeleportReloadIfEnabled()
-        addLog("Auto-Execute on Teleport: ENABLED (" .. ACCOUNT_NAME .. ")")
+        armTeleportReloadIfEnabled(true)
+        addLog("Auto Execute -> On")
     else
-        addLog("Auto-Execute on Teleport: DISABLED (" .. ACCOUNT_NAME .. ")")
+        addLog("Auto Execute -> Off")
     end
 end, C.Accent)
 
-addSliderRow(SysCard, "Startup Load Delay", 2, 45, initialLoaderCfg.loadDelaySec, function(v)
+Hub.UIControls.LoadDelaySec = addSliderRow(SysCard, "Load Delay", 2, 45, initialLoaderCfg.loadDelaySec, function(v)
     return tostring(math.floor(v)) .. "s"
 end, function(v)
     local cfg = readLoaderSettings()
     cfg.loadDelaySec = v
     saveLoaderSettings(cfg)
-    addLog("Startup load delay -> " .. tostring(v) .. "s (" .. ACCOUNT_NAME .. ")")
+    if Config.SyncSettings then
+        publishSharedSettings()
+    end
+    addLog("Load Delay -> " .. tostring(v) .. "s")
 end)
 
-addCheckRow(SysCard, "Anti-AFK (No Idle Kick / AutoRejoin)", Config.AntiAFK, function(state)
+Hub.UIControls.AntiAFK = addCheckRow(SysCard, "Anti-AFK", Config.AntiAFK, function(state)
     Config.AntiAFK = state
     saveInGameConfig()
 end, C.Green)
 
-local LogCard = createCard(ConfigsPage, "Detailed Activity Log (Copyable)")
+local LogCard = createCard(ConfigsPage, "Logs")
 local LogScroll = Instance.new("ScrollingFrame")
 LogScroll.Size = UDim2.new(1, 0, 0, 145)
 LogScroll.BackgroundColor3 = C.Bg
@@ -3613,7 +3899,7 @@ CopyLogBtn.BackgroundColor3 = Color3.fromRGB(30, 58, 108)
 CopyLogBtn.Font = Enum.Font.GothamBold
 CopyLogBtn.TextSize = 11
 CopyLogBtn.TextColor3 = Color3.new(1, 1, 1)
-CopyLogBtn.Text = "Copy All Logs"
+CopyLogBtn.Text = "Copy"
 CopyLogBtn.Parent = LogBtnRow
 addCorner(CopyLogBtn, 5)
 addStroke(CopyLogBtn, C.Accent, 1)
@@ -3625,7 +3911,7 @@ ClearLogBtn.BackgroundColor3 = C.Row
 ClearLogBtn.Font = Enum.Font.GothamBold
 ClearLogBtn.TextSize = 11
 ClearLogBtn.TextColor3 = C.Text
-ClearLogBtn.Text = "Clear Logs"
+ClearLogBtn.Text = "Clear"
 ClearLogBtn.Parent = LogBtnRow
 addCorner(ClearLogBtn, 5)
 addStroke(ClearLogBtn, C.Stroke, 1)
@@ -3669,24 +3955,24 @@ uiRefreshStatus = function()
     local spd = getSpeedLabel()
     local cash = formatCash(getPlayerMoney())
 
-    UI.LivePillLabel.Text = string.format("W %d/%s • %s • $%s", curW, maxW, spd, cash)
+    UI.LivePillLabel.Text = string.format("W%d/%s  |  %s  |  $%s", curW, maxW, spd, cash)
 
     local stateTxt = "Idle"
     if Hub.Playing then
-        stateTxt = string.format("Playing %d/%d", Hub.CurrentStepIndex, #Hub.MacroSteps)
+        stateTxt = string.format("Play %d/%d", Hub.CurrentStepIndex, #Hub.MacroSteps)
     elseif Hub.Recording then
-        stateTxt = "Recording..."
+        stateTxt = "Rec"
     end
 
-    UI.MacroInfoLabel.Text = string.format("Macro: %s (%d steps) • %s", Hub.LoadedMacroName, #Hub.MacroSteps, stateTxt)
-    UI.MiniPill.Text = string.format("AltTD W%d/%s • $%s • %s", curW, maxW, cash, stateTxt)
+    UI.MacroInfoLabel.Text = string.format("%s  |  %d steps  |  %s", Hub.LoadedMacroName, #Hub.MacroSteps, stateTxt)
+    UI.MiniPill.Text = string.format("W%d/%s  |  $%s  |  %s", curW, maxW, cash, stateTxt)
 
     if Hub.Playing then
-        UI.PlayBtn.BackgroundColor3 = Color3.fromRGB(127, 29, 29)
-        UI.PlayBtn.Text = "Stop Macro"
+        UI.PlayBtn.BackgroundColor3 = Color3.fromRGB(122, 34, 38)
+        UI.PlayBtn.Text = "Stop"
     else
-        UI.PlayBtn.BackgroundColor3 = Color3.fromRGB(22, 101, 52)
-        UI.PlayBtn.Text = "Play Macro"
+        UI.PlayBtn.BackgroundColor3 = Color3.fromRGB(28, 108, 74)
+        UI.PlayBtn.Text = "Play"
     end
 
     if Hub.Recording then
@@ -3789,12 +4075,18 @@ spawnTracked(function()
     local lastSpeedAttempt = 0
     local lastVoteAttempt = 0
     local lastAfkPulse = os.clock()
+    local lastSyncCheck = os.clock()
 
     while isAlive() do
         local okIter, errIter = pcall(function()
             resolveGameDeps(0)
             connectWorkspaceTowers()
             bindGameRemotes()
+
+            if Config.SyncSettings and (os.clock() - lastSyncCheck) >= 1.0 then
+                lastSyncCheck = os.clock()
+                applySharedSettingsIfNewer(false)
+            end
 
             local curWave = getCurrentWave()
             local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
@@ -3921,11 +4213,11 @@ UI.MacroNameBox.Text = Hub.LoadedMacroName
 uiRefreshMacroList()
 uiRefreshSteps()
 uiRefreshStatus()
-addLog(string.format("Alt TD Hub ready (%s | %d steps | Map %s N%d).", ACCOUNT_NAME, #Hub.MacroSteps, tostring(Config.MapKey), Config.NightNum))
+addLog(string.format("Ready (%s | %d steps | Map %s N%d)", ACCOUNT_NAME, #Hub.MacroSteps, tostring(Config.MapKey), Config.NightNum))
 
 pcall(function()
     StarterGui:SetCore("SendNotification", {
-        Title = "Alt TD Macro Hub",
+        Title = "FNTD Legacy",
         Text = string.format("%s: %s (%d steps)", ACCOUNT_NAME, Hub.LoadedMacroName, #Hub.MacroSteps),
         Duration = 3,
     })
