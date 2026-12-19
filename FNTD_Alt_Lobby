@@ -1,0 +1,2390 @@
+--[[
+    FNTD Legacy — Lobby Auto-Summon Hub
+    GitHub file: sergohappwils/fntdtestlegacy -> main -> FN_Lobby
+    Places: 105214520989640 (Main Lobby), 112551846924773 (Studio/Test Lobby)
+    Verified APIs (PID 19656):
+      - Shared.Config.Summon (Currency, Costs 1/10, CooldownSeconds, PityAt/PityKey, Rarities)
+      - Shared.Util.Odds (SummonLuck, SummonWeights)
+      - Modules.PlayerData.ClientState + Remotes.PlayerData.GetData / UpdateData
+      - Modules.Towers.TowersModule (GetStorage, GetMaxStorage)
+      - Remotes.Summons.Hatch (1 | 10), GetCurrentSummon, UpdateSummon
+      - Remotes.Misc.AutoDelete (toggles rarity) + LocalPlayer.AutoDelete folder
+]]
+
+local ENV = (getgenv and getgenv()) or _G
+
+if not game:IsLoaded() then
+    pcall(function()
+        game.Loaded:Wait()
+    end)
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser = game:GetService("VirtualUser")
+local StarterGui = game:GetService("StarterGui")
+
+local waitStart = os.clock()
+while not Players.LocalPlayer and (os.clock() - waitStart) < 20 do
+    task.wait(0.1)
+end
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+    return
+end
+
+local ACCOUNT_ID = tostring(LocalPlayer.UserId)
+local ACCOUNT_NAME = tostring(LocalPlayer.Name)
+
+local LOBBY_PLACES = {
+    [105214520989640] = true,
+    [112551846924773] = true,
+}
+
+-- Paths (per-account isolation, shared loader_<UserId>.json with FN_Loader & FN_InGame)
+local HUB_DIR = "AltTD_Hub"
+local ACCOUNTS_DIR = HUB_DIR .. "/accounts"
+local CACHE_DIR = HUB_DIR .. "/cache"
+local LOADER_SETTINGS_FILE = ACCOUNTS_DIR .. "/loader_" .. ACCOUNT_ID .. ".json"
+local LOADER_SETTINGS_BAK = ACCOUNTS_DIR .. "/loader_" .. ACCOUNT_ID .. ".json.bak"
+local LOBBY_SETTINGS_FILE = ACCOUNTS_DIR .. "/lobby_" .. ACCOUNT_ID .. ".json"
+local LOBBY_SETTINGS_BAK = ACCOUNTS_DIR .. "/lobby_" .. ACCOUNT_ID .. ".json.bak"
+local SHARED_LOBBY_FILE = HUB_DIR .. "/shared_lobby_settings.json"
+local SHARED_LOBBY_BAK = HUB_DIR .. "/shared_lobby_settings.json.bak"
+local GUI_NAME = "FNTD_Alt_Lobby_Hub"
+local DEFAULT_REPO_BASE = "https://raw.githubusercontent.com/sergohappwils/fntdtestlegacy/refs/heads/main/"
+
+local function ensureDir(path)
+    if not isfolder or not makefolder then
+        return false
+    end
+    local okE, ex = pcall(isfolder, path)
+    if okE and ex then
+        return true
+    end
+    return pcall(makefolder, path)
+end
+
+local function safeReadFile(path)
+    if not isfile or not readfile then
+        return nil
+    end
+    local okE, ex = pcall(isfile, path)
+    if not okE or not ex then
+        return nil
+    end
+    local okR, data = pcall(readfile, path)
+    if okR and type(data) == "string" and #data > 0 then
+        return data
+    end
+    return nil
+end
+
+local function atomicWriteFile(path, content)
+    if not writefile then
+        return false
+    end
+    ensureDir(HUB_DIR)
+    ensureDir(ACCOUNTS_DIR)
+    ensureDir(CACHE_DIR)
+    local tmp = path .. "." .. ACCOUNT_ID .. ".tmp"
+    local okTmp = pcall(writefile, tmp, content)
+    if okTmp and isfile and readfile then
+        local okE, ex = pcall(isfile, tmp)
+        if okE and ex then
+            local okR, ver = pcall(readfile, tmp)
+            if okR and ver == content then
+                local okW = pcall(writefile, path, content)
+                if delfile then
+                    pcall(delfile, tmp)
+                end
+                return okW
+            end
+        end
+    end
+    return pcall(writefile, path, content)
+end
+
+local function readJsonWithBackup(primary, backup)
+    for _, p in ipairs({ primary, backup }) do
+        local raw = safeReadFile(p)
+        if raw then
+            local ok, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
+            if ok and type(decoded) == "table" then
+                return decoded
+            end
+        end
+    end
+    return nil
+end
+
+local function writeJsonWithBackup(primary, backup, tbl)
+    local ok, encoded = pcall(HttpService.JSONEncode, HttpService, tbl)
+    if not ok or type(encoded) ~= "string" then
+        return false
+    end
+    atomicWriteFile(primary, encoded)
+    atomicWriteFile(backup, encoded)
+    return true
+end
+
+local function readLoaderSettings()
+    local d = readJsonWithBackup(LOADER_SETTINGS_FILE, LOADER_SETTINGS_BAK) or {}
+    local rawDelay = tonumber(d.loadDelaySec)
+    local savedRepo = (type(d.repoBase) == "string" and d.repoBase ~= "" and not d.repoBase:find("YOUR_USERNAME", 1, true)) and d.repoBase or nil
+    return {
+        autoExecute = (d.autoExecute ~= false),
+        userUnloaded = (d.userUnloaded == true),
+        loadDelaySec = math.clamp(math.floor((rawDelay or 6) + 0.5), 2, 45),
+        repoBase = savedRepo or (ENV.FNTD_ALT_REPO_BASE or DEFAULT_REPO_BASE),
+    }
+end
+
+local function saveLoaderSettings(cfg)
+    local payload = {
+        autoExecute = (cfg.autoExecute == true),
+        userUnloaded = (cfg.userUnloaded == true),
+        loadDelaySec = math.clamp(math.floor((tonumber(cfg.loadDelaySec) or 6) + 0.5), 2, 45),
+        repoBase = tostring(cfg.repoBase or DEFAULT_REPO_BASE),
+    }
+    ENV.__ALT_TD_AUTO_EXECUTE = payload.autoExecute
+    ENV.__ALT_TD_USER_UNLOADED = payload.userUnloaded
+    writeJsonWithBackup(LOADER_SETTINGS_FILE, LOADER_SETTINGS_BAK, payload)
+end
+
+local function getQueueTeleportFn()
+    return queue_on_teleport
+        or (syn and syn.queue_on_teleport)
+        or (fluxus and fluxus.queue_on_teleport)
+        or queueonteleport
+end
+
+local function armTeleportReloadIfEnabled(forceQueue)
+    local loaderCfg = readLoaderSettings()
+    if loaderCfg.autoExecute ~= true or loaderCfg.userUnloaded == true then
+        return false
+    end
+    local qFn = getQueueTeleportFn()
+    if type(qFn) ~= "function" then
+        return false
+    end
+    if not forceQueue and ENV.__ALT_TD_LOADER_ARMED_DM == game then
+        return true
+    end
+    ENV.__ALT_TD_LOADER_ARMED_DM = game
+
+    local escapedRepo = tostring(loaderCfg.repoBase or DEFAULT_REPO_BASE):gsub("\\", "\\\\"):gsub('"', '\\"')
+    local payload = table.concat({
+        'task.spawn(function()',
+        '    if not game:IsLoaded() then pcall(function() game.Loaded:Wait() end) end',
+        '    local Players = game:GetService("Players")',
+        '    local HttpService = game:GetService("HttpService")',
+        '    local StarterGui = game:GetService("StarterGui")',
+        '    local t0 = os.clock()',
+        '    while not Players.LocalPlayer and (os.clock() - t0) < 25 do task.wait(0.15) end',
+        '    local lp = Players.LocalPlayer',
+        '    if not lp then return end',
+        '    local pg = lp:FindFirstChildOfClass("PlayerGui")',
+        '    if not pg then pcall(function() pg = lp:WaitForChild("PlayerGui", 15) end) end',
+        '    task.wait(1.2)',
+        '    local uid = tostring(lp.UserId)',
+        '    local genv = (getgenv and getgenv()) or _G',
+        '    local function readCfg(p)',
+        '        if not isfile or not readfile then return nil end',
+        '        local okE, ex = pcall(isfile, p)',
+        '        if not okE or not ex then return nil end',
+        '        local okR, raw = pcall(readfile, p)',
+        '        if not okR or type(raw) ~= "string" then return nil end',
+        '        local okJ, dec = pcall(HttpService.JSONDecode, HttpService, raw)',
+        '        return (okJ and type(dec) == "table") and dec or nil',
+        '    end',
+        '    local cfg = readCfg("AltTD_Hub/accounts/loader_" .. uid .. ".json") or readCfg("AltTD_Hub/accounts/loader_" .. uid .. ".json.bak")',
+        '    if cfg and (cfg.autoExecute == false or cfg.userUnloaded == true) then return end',
+        '    if genv.__ALT_TD_LOADER_CLAIMED_DM == game then return end',
+        '    genv.__ALT_TD_LOADER_CLAIMED_DM = game',
+        '    local repo = (cfg and type(cfg.repoBase) == "string" and cfg.repoBase) or "' .. escapedRepo .. '"',
+        '    local compiledFn',
+        '    if repo:match("^https?://") and not repo:find("YOUR_USERNAME", 1, true) then',
+        '        for attempt, dSec in ipairs({ 0, 1.0, 2.0, 3.0 }) do',
+        '            if dSec > 0 then task.wait(dSec) end',
+        '            local okH, body = pcall(function() return game:HttpGet(repo .. "FN_Loader?t=" .. tostring(os.time()) .. "_" .. tostring(attempt), true) end)',
+        '            if okH and type(body) == "string" and #body > 500 and not body:match("^%s*<") then',
+        '                local fn = loadstring(body, "=FN_Loader_TP")',
+        '                if fn then',
+        '                    compiledFn = fn',
+        '                    if writefile then pcall(function() writefile("AltTD_Hub/cache/FNTD_Alt_Loader.txt", body) end) end',
+        '                    break',
+        '                end',
+        '            end',
+        '        end',
+        '    end',
+        '    if not compiledFn and isfile and readfile then',
+        '        for _, p in ipairs({ "AltTD_Hub/cache/FNTD_Alt_Loader.txt", "DecompilerHub/fntdscripts/FNTD_Alt_Loader.txt", "fntdscripts/FNTD_Alt_Loader.txt", "FNTD_Alt_Loader.txt" }) do',
+        '            local okE, ex = pcall(isfile, p)',
+        '            if okE and ex then',
+        '                local okR, raw = pcall(readfile, p)',
+        '                if okR and type(raw) == "string" and #raw > 500 then',
+        '                    local fn = loadstring(raw, "=FN_Loader_Local")',
+        '                    if fn then compiledFn = fn break end',
+        '                end',
+        '            end',
+        '        end',
+        '    end',
+        '    if not compiledFn and repo:match("^https?://") and not repo:find("YOUR_USERNAME", 1, true) then',
+        '        local okH, body = pcall(function() return game:HttpGet(repo .. "FN_Lobby?t=" .. tostring(os.time()), true) end)',
+        '        if okH and type(body) == "string" and #body > 1000 and not body:match("^%s*<") then',
+        '            local fn = loadstring(body, "=FN_Lobby_TP")',
+        '            if fn then compiledFn = fn end',
+        '        end',
+        '    end',
+        '    if compiledFn then',
+        '        local okRun, runErr = pcall(compiledFn)',
+        '        if not okRun then',
+        '            genv.__ALT_TD_LOADER_CLAIMED_DM = nil',
+        '            pcall(function() StarterGui:SetCore("SendNotification", { Title = "FNTD Legacy", Text = "Lobby load error: " .. tostring(runErr), Duration = 5 }) end)',
+        '        end',
+        '    else',
+        '        genv.__ALT_TD_LOADER_CLAIMED_DM = nil',
+        '    end',
+        'end)',
+    }, "\n")
+    pcall(qFn, payload)
+    return true
+end
+
+-- If not in Lobby, arm teleport router and exit cleanly
+if not LOBBY_PLACES[game.PlaceId] then
+    local cfg = readLoaderSettings()
+    if cfg.autoExecute and not cfg.userUnloaded then
+        armTeleportReloadIfEnabled()
+    end
+    return
+end
+
+-- Cleanly unload previous singleton instance
+local HAD_PREV_HUB = (ENV.FNTD_Alt_Lobby ~= nil)
+if ENV.FNTD_Alt_Lobby and type(ENV.FNTD_Alt_Lobby.Unload) == "function" then
+    pcall(ENV.FNTD_Alt_Lobby.Unload, ENV.FNTD_Alt_Lobby, { fromReload = true })
+end
+
+ENV.__ALT_TD_LOBBY_SEQ = (ENV.__ALT_TD_LOBBY_SEQ or 0) + 1
+local MY_SEQ = ENV.__ALT_TD_LOBBY_SEQ
+
+local initialLoaderCfg = readLoaderSettings()
+if initialLoaderCfg.userUnloaded then
+    initialLoaderCfg.userUnloaded = false
+    saveLoaderSettings(initialLoaderCfg)
+end
+if initialLoaderCfg.autoExecute then
+    armTeleportReloadIfEnabled()
+end
+
+-- Wait for PlayerGui + optional startup delay when arriving fresh via auto-execute
+if ENV.__ALT_TD_LOBBY_WAITED_DM ~= game and not HAD_PREV_HUB then
+    pcall(function()
+        if not LocalPlayer:FindFirstChildOfClass("PlayerGui") then
+            LocalPlayer:WaitForChild("PlayerGui", 12)
+        end
+    end)
+    if ENV.__ALT_TD_LOADER_CLAIMED_DM == game then
+        local waitSec = math.clamp(math.floor((tonumber(initialLoaderCfg.loadDelaySec) or 6) + 0.5), 2, 45)
+        pcall(function()
+            StarterGui:SetCore("SendNotification", {
+                Title = "FNTD Legacy · Lobby",
+                Text = "Waiting " .. tostring(waitSec) .. "s (" .. ACCOUNT_NAME .. ")...",
+                Duration = 3,
+            })
+        end)
+        task.wait(waitSec)
+    end
+    ENV.__ALT_TD_LOBBY_WAITED_DM = game
+end
+
+-- Safe Module & Remote Resolution
+local function safeRequire(inst)
+    if not inst then
+        return nil
+    end
+    local ok, mod = pcall(require, inst)
+    return ok and mod or nil
+end
+
+local SummonConfig, TowersConfig, MiscConfig, OddsModule, ClientState, TowersModule
+local HatchRemote, GetCurrentSummonRemote, UpdateSummonRemote, AutoDeleteRemote, GetDataRemote, UpdateDataRemote
+
+local function resolveLobbyDeps(maxWaitSec)
+    local deadline = os.clock() + (tonumber(maxWaitSec) or 0)
+    while true do
+        local Shared = ReplicatedStorage:FindFirstChild("Shared")
+        local SharedConfig = Shared and Shared:FindFirstChild("Config")
+        local SharedUtil = Shared and Shared:FindFirstChild("Util")
+        local Configs = ReplicatedStorage:FindFirstChild("Configs")
+        local Modules = ReplicatedStorage:FindFirstChild("Modules")
+        local Remotes = ReplicatedStorage:FindFirstChild("Remotes")
+
+        if not SummonConfig and SharedConfig then
+            SummonConfig = safeRequire(SharedConfig:FindFirstChild("Summon"))
+        end
+        if not OddsModule and SharedUtil then
+            OddsModule = safeRequire(SharedUtil:FindFirstChild("Odds"))
+        end
+        if not TowersConfig and Configs then
+            TowersConfig = safeRequire(Configs:FindFirstChild("Towers"))
+        end
+        if not MiscConfig and Configs then
+            MiscConfig = safeRequire(Configs:FindFirstChild("Misc"))
+        end
+        if not ClientState and Modules and Modules:FindFirstChild("PlayerData") then
+            ClientState = safeRequire(Modules.PlayerData:FindFirstChild("ClientState"))
+        end
+        if not TowersModule and Modules and Modules:FindFirstChild("Towers") then
+            TowersModule = safeRequire(Modules.Towers:FindFirstChild("TowersModule"))
+        end
+
+        if Remotes then
+            local Summons = Remotes:FindFirstChild("Summons")
+            local Misc = Remotes:FindFirstChild("Misc")
+            local PData = Remotes:FindFirstChild("PlayerData")
+            if Summons then
+                HatchRemote = HatchRemote or Summons:FindFirstChild("Hatch")
+                GetCurrentSummonRemote = GetCurrentSummonRemote or Summons:FindFirstChild("GetCurrentSummon")
+                UpdateSummonRemote = UpdateSummonRemote or Summons:FindFirstChild("UpdateSummon")
+            end
+            if Misc then
+                AutoDeleteRemote = AutoDeleteRemote or Misc:FindFirstChild("AutoDelete")
+            end
+            if PData then
+                GetDataRemote = GetDataRemote or PData:FindFirstChild("GetData")
+                UpdateDataRemote = UpdateDataRemote or PData:FindFirstChild("UpdateData")
+            end
+        end
+
+        if (HatchRemote and SummonConfig and ClientState) or os.clock() >= deadline then
+            break
+        end
+        task.wait(0.15)
+    end
+end
+
+resolveLobbyDeps(6)
+
+-- Dynamic Summon Metadata from Shared.Config.Summon
+local SUMMON_COSTS = {}
+local SUMMON_AMOUNTS = {}
+local BASE_COOLDOWN = 5
+local PITY_KEY = "Normal"
+local PITY_MAX = 500
+local PITY_RARITY = "Secret"
+local RARITY_LIST = {}
+local SELL_VALUES = (MiscConfig and type(MiscConfig.SellValues) == "table") and MiscConfig.SellValues or {}
+
+if type(SummonConfig) == "table" then
+    if type(SummonConfig.Costs) == "table" then
+        for k, v in pairs(SummonConfig.Costs) do
+            local n = tonumber(k)
+            local c = tonumber(v)
+            if n and c then
+                SUMMON_COSTS[n] = c
+                table.insert(SUMMON_AMOUNTS, n)
+            end
+        end
+        table.sort(SUMMON_AMOUNTS)
+    end
+    if tonumber(SummonConfig.CooldownSeconds) then
+        BASE_COOLDOWN = math.max(1, tonumber(SummonConfig.CooldownSeconds))
+    end
+    if type(SummonConfig.PityKey) == "string" and SummonConfig.PityKey ~= "" then
+        PITY_KEY = SummonConfig.PityKey
+    end
+    if tonumber(SummonConfig.PityAt) then
+        PITY_MAX = math.max(1, tonumber(SummonConfig.PityAt))
+    end
+    if type(SummonConfig.PityRarity) == "string" and SummonConfig.PityRarity ~= "" then
+        PITY_RARITY = SummonConfig.PityRarity
+    end
+    if type(SummonConfig.Rarities) == "table" then
+        local idxs = {}
+        for k, info in pairs(SummonConfig.Rarities) do
+            if type(info) == "table" and type(info.Rarity) == "string" then
+                table.insert(idxs, { idx = tonumber(k) or 99, name = info.Rarity, chance = tonumber(info.Chance) or 0 })
+            end
+        end
+        table.sort(idxs, function(a, b) return a.idx < b.idx end)
+        for _, entry in ipairs(idxs) do
+            table.insert(RARITY_LIST, entry)
+        end
+    end
+end
+
+if #SUMMON_AMOUNTS == 0 then
+    SUMMON_AMOUNTS = { 1, 10 }
+    SUMMON_COSTS = { [1] = 100, [10] = 900 }
+end
+
+if #RARITY_LIST == 0 then
+    RARITY_LIST = {
+        { idx = 1, name = "Uncommon", chance = 50 },
+        { idx = 2, name = "Rare", chance = 30 },
+        { idx = 3, name = "Epic", chance = 17.74 },
+        { idx = 4, name = "Mythic", chance = 2 },
+        { idx = 5, name = "Secret", chance = 0.25 },
+        { idx = 6, name = "Nightmare", chance = 0.01 },
+    }
+end
+
+local Hub = {
+    Alive = true,
+    Minimized = false,
+    ActiveTab = "Summon",
+    Summoning = false,
+    LastSummonAt = 0,
+    SessionPulls = 0,
+    SessionSpent = 0,
+    SessionCounts = {},
+    CurrentBanner = {},
+    BannerLuck = 1,
+    BannerWeights = nil,
+    CachedData = nil,
+    UIDirty = true,
+    LastSharedRev = 0,
+    LastNotice = "",
+    Connections = {},
+    Threads = {},
+    DestroyTargets = {},
+    Logs = {},
+    UIControls = {},
+    AutoDeleteChips = {},
+}
+ENV.FNTD_Alt_Lobby = Hub
+
+local function isAlive()
+    return Hub.Alive and ENV.__ALT_TD_LOBBY_SEQ == MY_SEQ
+end
+
+local function trackConn(conn)
+    if conn then
+        table.insert(Hub.Connections, conn)
+    end
+    return conn
+end
+
+local function spawnTracked(fn)
+    local co = task.spawn(fn)
+    table.insert(Hub.Threads, co)
+    return co
+end
+
+-- Per-Account Config (Auto-Summon OFF by default; Auto-Delete NEVER force-enabled)
+local Config = {
+    SyncSettings = true,
+    AutoSummon = false,
+    SummonAmount = SUMMON_AMOUNTS[#SUMMON_AMOUNTS] or 10,
+    FallbackSingle = false,
+    MinTokensReserve = 0,
+    CooldownSec = math.max(1.0, BASE_COOLDOWN + 0.25),
+    AntiAFK = true,
+    WindowX = nil,
+    WindowY = nil,
+}
+
+local function loadLobbyConfig()
+    local s = readJsonWithBackup(LOBBY_SETTINGS_FILE, LOBBY_SETTINGS_BAK)
+    if not s then
+        return
+    end
+    for _, k in ipairs({ "SyncSettings", "AutoSummon", "FallbackSingle", "AntiAFK" }) do
+        if type(s[k]) == "boolean" then
+            Config[k] = s[k]
+        end
+    end
+    if type(s.SummonAmount) == "number" and SUMMON_COSTS[s.SummonAmount] then
+        Config.SummonAmount = s.SummonAmount
+    end
+    if type(s.MinTokensReserve) == "number" then
+        Config.MinTokensReserve = math.max(0, math.floor(s.MinTokensReserve))
+    end
+    if type(s.CooldownSec) == "number" then
+        Config.CooldownSec = math.clamp(s.CooldownSec, 1.0, 20.0)
+    end
+    if type(s.WindowX) == "number" and type(s.WindowY) == "number" then
+        Config.WindowX = s.WindowX
+        Config.WindowY = s.WindowY
+    end
+end
+
+local function publishSharedLobbySettings()
+    if not Config.SyncSettings then
+        return
+    end
+    local prev = readJsonWithBackup(SHARED_LOBBY_FILE, SHARED_LOBBY_BAK) or {}
+    local nextRev = (tonumber(prev.rev) or Hub.LastSharedRev or 0) + 1
+    local lCfg = readLoaderSettings()
+    Hub.LastSharedRev = nextRev
+    writeJsonWithBackup(SHARED_LOBBY_FILE, SHARED_LOBBY_BAK, {
+        rev = nextRev,
+        by = ACCOUNT_ID,
+        AutoSummon = Config.AutoSummon,
+        SummonAmount = Config.SummonAmount,
+        FallbackSingle = Config.FallbackSingle,
+        MinTokensReserve = Config.MinTokensReserve,
+        CooldownSec = Config.CooldownSec,
+        AntiAFK = Config.AntiAFK,
+        autoExecute = lCfg.autoExecute,
+        loadDelaySec = lCfg.loadDelaySec,
+    })
+end
+
+local function saveLobbyConfig(skipBroadcast)
+    writeJsonWithBackup(LOBBY_SETTINGS_FILE, LOBBY_SETTINGS_BAK, Config)
+    if not skipBroadcast and Config.SyncSettings then
+        publishSharedLobbySettings()
+    end
+end
+
+local function applySharedLobbySettings(forceApply)
+    if not Config.SyncSettings then
+        return false
+    end
+    local d = readJsonWithBackup(SHARED_LOBBY_FILE, SHARED_LOBBY_BAK)
+    if not d or type(d.rev) ~= "number" then
+        return false
+    end
+    if not forceApply and (d.rev <= (Hub.LastSharedRev or 0) or tostring(d.by or "") == ACCOUNT_ID) then
+        return false
+    end
+    Hub.LastSharedRev = d.rev
+    local changed = false
+    for _, k in ipairs({ "AutoSummon", "FallbackSingle", "AntiAFK" }) do
+        if type(d[k]) == "boolean" and Config[k] ~= d[k] then
+            Config[k] = d[k]
+            changed = true
+        end
+    end
+    if type(d.SummonAmount) == "number" and SUMMON_COSTS[d.SummonAmount] and Config.SummonAmount ~= d.SummonAmount then
+        Config.SummonAmount = d.SummonAmount
+        changed = true
+    end
+    if type(d.MinTokensReserve) == "number" then
+        local mv = math.max(0, math.floor(d.MinTokensReserve))
+        if Config.MinTokensReserve ~= mv then
+            Config.MinTokensReserve = mv
+            changed = true
+        end
+    end
+    if type(d.CooldownSec) == "number" then
+        local cv = math.clamp(d.CooldownSec, 1.0, 20.0)
+        if math.abs(Config.CooldownSec - cv) > 0.01 then
+            Config.CooldownSec = cv
+            changed = true
+        end
+    end
+    if type(d.autoExecute) == "boolean" or type(d.loadDelaySec) == "number" then
+        local lCfg = readLoaderSettings()
+        local lChanged = false
+        if type(d.autoExecute) == "boolean" and lCfg.autoExecute ~= d.autoExecute then
+            lCfg.autoExecute = d.autoExecute
+            lChanged = true
+        end
+        if type(d.loadDelaySec) == "number" then
+            local lv = math.clamp(math.floor(d.loadDelaySec + 0.5), 2, 45)
+            if lCfg.loadDelaySec ~= lv then
+                lCfg.loadDelaySec = lv
+                lChanged = true
+            end
+        end
+        if lChanged then
+            saveLoaderSettings(lCfg)
+            if lCfg.autoExecute then
+                armTeleportReloadIfEnabled(true)
+            end
+            changed = true
+        end
+    end
+    if changed then
+        saveLobbyConfig(true)
+        local c = Hub.UIControls
+        local lCfg = readLoaderSettings()
+        if c.AutoSummon then c.AutoSummon.SetState(Config.AutoSummon) end
+        if c.SummonAmount then c.SummonAmount.SetValue(Config.SummonAmount) end
+        if c.FallbackSingle then c.FallbackSingle.SetState(Config.FallbackSingle) end
+        if c.MinTokensReserve then c.MinTokensReserve.SetValue(Config.MinTokensReserve) end
+        if c.CooldownSec then c.CooldownSec.SetValue(Config.CooldownSec) end
+        if c.AntiAFK then c.AntiAFK.SetState(Config.AntiAFK) end
+        if c.AutoExecute then c.AutoExecute.SetState(lCfg.autoExecute) end
+        if c.LoadDelaySec then c.LoadDelaySec.SetValue(lCfg.loadDelaySec) end
+    end
+    return changed
+end
+
+loadLobbyConfig()
+if Config.SyncSettings then
+    applySharedLobbySettings(true)
+end
+
+-- Live Game Data Helpers
+local function getPlayerData()
+    if ClientState and type(ClientState.GetData) == "function" then
+        local ok, data = pcall(ClientState.GetData)
+        if ok and type(data) == "table" then
+            Hub.CachedData = data
+            return data
+        end
+    end
+    if Hub.CachedData then
+        return Hub.CachedData
+    end
+    if GetDataRemote and GetDataRemote:IsA("RemoteFunction") then
+        local ok, data = pcall(GetDataRemote.InvokeServer, GetDataRemote)
+        if ok and type(data) == "table" then
+            Hub.CachedData = data
+            return data
+        end
+    end
+    return nil
+end
+
+local function getTokens(data)
+    data = data or getPlayerData()
+    if data and tonumber(data.Tokens) then
+        return math.floor(tonumber(data.Tokens))
+    end
+    return 0
+end
+
+local function getPity(data)
+    data = data or getPlayerData()
+    if data and type(data.Pity) == "table" then
+        return math.floor(tonumber(data.Pity[PITY_KEY]) or 0)
+    end
+    return 0
+end
+
+local function getStorageInfo(data)
+    data = data or getPlayerData()
+    if not data or not TowersModule then
+        return 0, 0
+    end
+    local okC, cur = pcall(TowersModule.GetStorage, data)
+    local okM, max = pcall(TowersModule.GetMaxStorage, data)
+    return (okC and tonumber(cur) or 0), (okM and tonumber(max) or 0)
+end
+
+local function getAutoDeleteFolder()
+    return LocalPlayer:FindFirstChild("AutoDelete")
+end
+
+local function isAutoDeleteEnabled(rarityName)
+    local folder = getAutoDeleteFolder()
+    return folder ~= nil and folder:FindFirstChild(rarityName) ~= nil
+end
+
+local function getActiveAutoDeleteList()
+    local list = {}
+    local folder = getAutoDeleteFolder()
+    if folder then
+        for _, r in ipairs(RARITY_LIST) do
+            if folder:FindFirstChild(r.name) then
+                table.insert(list, r.name)
+            end
+        end
+    end
+    return list
+end
+
+local function formatNum(n)
+    local num = math.floor(tonumber(n) or 0)
+    if num >= 1e6 then
+        return string.format("%.2fM", num / 1e6)
+    elseif num >= 1e4 then
+        return string.format("%.1fK", num / 1e3)
+    end
+    local s = tostring(num)
+    return s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+end
+
+local function formatPct(p)
+    return (string.format("%.2f", tonumber(p) or 0):gsub("0+$", ""):gsub("%.$", "")) .. "%"
+end
+
+local function getUnitRarity(unitName)
+    if type(TowersConfig) == "table" then
+        local def = TowersConfig[unitName] or (type(TowersConfig.Towers) == "table" and TowersConfig.Towers[unitName])
+        if type(def) == "table" and type(def.Rarity) == "string" then
+            return def.Rarity
+        end
+    end
+    return "Unknown"
+end
+
+-- Forward UI refresh callbacks
+local uiRefreshAll = function() end
+local uiRefreshBanner = function() end
+local uiRefreshAutoDelete = function() end
+local uiRefreshLogs = function() end
+
+local function addLog(msg)
+    local line = string.format("[%s] %s", os.date("%H:%M:%S"), tostring(msg))
+    table.insert(Hub.Logs, line)
+    while #Hub.Logs > 140 do
+        table.remove(Hub.Logs, 1)
+    end
+    Hub.UIDirty = true
+end
+
+local function copyToClipboard(text)
+    local fn = setclipboard or toclipboard or (Clipboard and Clipboard.set)
+    if type(fn) == "function" then
+        return pcall(fn, text)
+    end
+    return false
+end
+
+local function refreshOddsCache()
+    if not OddsModule then
+        return
+    end
+    local okL, l = pcall(OddsModule.SummonLuck)
+    if okL and tonumber(l) then
+        Hub.BannerLuck = tonumber(l)
+    end
+    local okW, w = pcall(OddsModule.SummonWeights, Hub.BannerLuck)
+    if okW and type(w) == "table" then
+        Hub.BannerWeights = w
+    end
+end
+
+local function refreshBannerFromServer()
+    if not GetCurrentSummonRemote or not GetCurrentSummonRemote:IsA("RemoteFunction") then
+        return
+    end
+    local ok, tbl = pcall(GetCurrentSummonRemote.InvokeServer, GetCurrentSummonRemote)
+    if ok and type(tbl) == "table" then
+        Hub.CurrentBanner = tbl
+    end
+    refreshOddsCache()
+    Hub.UIDirty = true
+end
+
+local function toggleAutoDeleteRarity(rarityName)
+    if rarityName == PITY_RARITY then
+        addLog(rarityName .. " cannot be auto-deleted by the game.")
+        return
+    end
+    if not AutoDeleteRemote then
+        addLog("AutoDelete remote missing.")
+        return
+    end
+    local folder = getAutoDeleteFolder()
+    local beforeCount = folder and #folder:GetChildren() or 0
+    local wasOn = isAutoDeleteEnabled(rarityName)
+
+    pcall(AutoDeleteRemote.FireServer, AutoDeleteRemote, rarityName)
+
+    spawnTracked(function()
+        local deadline = os.clock() + 1.2
+        while isAlive() and os.clock() < deadline do
+            local f = getAutoDeleteFolder()
+            if (f and #f:GetChildren() or 0) ~= beforeCount then
+                break
+            end
+            task.wait(0.05)
+        end
+        if isAlive() then
+            local nowOn = isAutoDeleteEnabled(rarityName)
+            if nowOn ~= wasOn then
+                addLog("Auto-Sell " .. rarityName .. " -> " .. (nowOn and "ON" or "OFF"))
+            else
+                addLog("Auto-Sell " .. rarityName .. " toggle sent (state: " .. (nowOn and "ON" or "OFF") .. ")")
+            end
+            Hub.UIDirty = true
+        end
+    end)
+end
+
+local function performSummon(requestedAmount, fromAuto)
+    if Hub.Summoning then
+        return false, "Busy"
+    end
+    resolveLobbyDeps(0)
+    if not HatchRemote or not HatchRemote:IsA("RemoteFunction") then
+        return false, "Hatch remote missing"
+    end
+
+    local data = getPlayerData()
+    local tokens = getTokens(data)
+    local curStor, maxStor = getStorageInfo(data)
+    local spendable = tokens
+
+    local amt = tonumber(requestedAmount) or Config.SummonAmount
+    local cost = SUMMON_COSTS[amt]
+    if not cost then
+        amt = SUMMON_AMOUNTS[1] or 1
+        cost = SUMMON_COSTS[amt] or 100
+    end
+
+    if spendable < cost then
+        if fromAuto and Config.FallbackSingle and amt > 1 and SUMMON_COSTS[1] and spendable >= SUMMON_COSTS[1] then
+            amt = 1
+            cost = SUMMON_COSTS[1]
+        else
+            local needMsg = string.format("Need %s Tokens (have %s)", formatNum(cost), formatNum(tokens))
+            Hub.LastNotice = needMsg
+            if not fromAuto then
+                addLog(needMsg)
+            end
+            return false, needMsg
+        end
+    end
+
+    if maxStor > 0 then
+        local freeSlots = maxStor - curStor
+        local autoDelActive = (#getActiveAutoDeleteList() > 0)
+        if freeSlots <= 0 and not autoDelActive then
+            local fullMsg = string.format("Storage full (%d/%d). Enable Auto-Sell or free space.", curStor, maxStor)
+            Hub.LastNotice = fullMsg
+            if not fromAuto or Hub.LastStorageWarn ~= fullMsg then
+                Hub.LastStorageWarn = fullMsg
+                addLog(fullMsg)
+            end
+            return false, fullMsg
+        end
+        Hub.LastStorageWarn = nil
+    end
+
+    Hub.Summoning = true
+    Hub.LastSummonAt = os.clock()
+    Hub.UIDirty = true
+
+    local ok, result = pcall(HatchRemote.InvokeServer, HatchRemote, amt)
+    Hub.Summoning = false
+
+    if not ok then
+        local errTxt = "Summon error: " .. tostring(result)
+        Hub.LastNotice = errTxt
+        addLog(errTxt)
+        Hub.UIDirty = true
+        return false, errTxt
+    end
+
+    if type(result) == "table" and #result > 0 then
+        Hub.SessionPulls = Hub.SessionPulls + #result
+        Hub.SessionSpent = Hub.SessionSpent + cost
+        local rarityTally = {}
+        local rareFinds = {}
+        for _, unitName in ipairs(result) do
+            local rName = getUnitRarity(unitName)
+            rarityTally[rName] = (rarityTally[rName] or 0) + 1
+            Hub.SessionCounts[rName] = (Hub.SessionCounts[rName] or 0) + 1
+            if rName == "Mythic" or rName == "Secret" or rName == "Nightmare" then
+                table.insert(rareFinds, unitName .. " [" .. rName .. "]")
+            end
+        end
+        local summaryParts = {}
+        for _, r in ipairs(RARITY_LIST) do
+            if rarityTally[r.name] then
+                table.insert(summaryParts, tostring(rarityTally[r.name]) .. "x " .. r.name)
+            end
+        end
+        local msg = string.format("Pulled %dx (-%s): %s", #result, formatNum(cost), table.concat(summaryParts, ", "))
+        if #rareFinds > 0 then
+            msg = msg .. "  ★ " .. table.concat(rareFinds, ", ")
+        end
+        Hub.LastNotice = msg
+        addLog(msg)
+        Hub.UIDirty = true
+        return true, msg
+    else
+        local failMsg = "Server returned empty pull (cooldown, low Tokens, or full storage)."
+        Hub.LastNotice = failMsg
+        addLog(failMsg)
+        Hub.UIDirty = true
+        return false, failMsg
+    end
+end
+
+-- Live Remote Listeners
+if UpdateDataRemote and UpdateDataRemote:IsA("RemoteEvent") then
+    trackConn(UpdateDataRemote.OnClientEvent:Connect(function(newData)
+        if not isAlive() or typeof(newData) ~= "table" then
+            return
+        end
+        Hub.CachedData = newData
+        Hub.UIDirty = true
+    end))
+end
+
+if UpdateSummonRemote and UpdateSummonRemote:IsA("RemoteEvent") then
+    trackConn(UpdateSummonRemote.OnClientEvent:Connect(function(newBanner)
+        if not isAlive() then
+            return
+        end
+        if type(newBanner) == "table" then
+            Hub.CurrentBanner = newBanner
+        else
+            spawnTracked(refreshBannerFromServer)
+        end
+        Hub.UIDirty = true
+    end))
+end
+
+local function hookAutoDeleteFolder()
+    local folder = getAutoDeleteFolder()
+    if not folder or Hub.AutoDeleteHooked == folder then
+        return
+    end
+    Hub.AutoDeleteHooked = folder
+    trackConn(folder.ChildAdded:Connect(function()
+        if isAlive() then
+            Hub.UIDirty = true
+        end
+    end))
+    trackConn(folder.ChildRemoved:Connect(function()
+        if isAlive() then
+            Hub.UIDirty = true
+        end
+    end))
+end
+hookAutoDeleteFolder()
+
+-- ==================== RESPONSIVE DARK UI (Mobile / Tablet / PC) ====================
+local UI = {
+    Pages = {},
+}
+
+local function initUI()
+local C = {
+    Bg = Color3.fromRGB(13, 14, 19),
+    Surface = Color3.fromRGB(19, 21, 27),
+    Card = Color3.fromRGB(22, 25, 33),
+    Row = Color3.fromRGB(29, 33, 43),
+    Stroke = Color3.fromRGB(45, 51, 66),
+    Text = Color3.fromRGB(236, 239, 246),
+    Sub = Color3.fromRGB(148, 156, 174),
+    Muted = Color3.fromRGB(100, 108, 126),
+    Accent = Color3.fromRGB(92, 150, 248),
+    Green = Color3.fromRGB(44, 188, 128),
+    Red = Color3.fromRGB(226, 84, 84),
+    Amber = Color3.fromRGB(236, 174, 68),
+}
+
+local RARITY_COLORS = {
+    Common = Color3.fromRGB(165, 170, 180),
+    Uncommon = Color3.fromRGB(78, 196, 118),
+    Rare = Color3.fromRGB(76, 154, 248),
+    Epic = Color3.fromRGB(178, 106, 248),
+    Mythic = Color3.fromRGB(242, 86, 112),
+    Secret = Color3.fromRGB(248, 194, 66),
+    Nightmare = Color3.fromRGB(255, 72, 72),
+}
+
+local function addCorner(obj, r)
+    local uc = Instance.new("UICorner")
+    uc.CornerRadius = UDim.new(0, r or 6)
+    uc.Parent = obj
+    return uc
+end
+
+local function addStroke(obj, col, thick, trans)
+    local us = Instance.new("UIStroke")
+    us.Color = col or C.Stroke
+    us.Thickness = thick or 1
+    us.Transparency = trans or 0
+    us.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    us.Parent = obj
+    return us
+end
+
+local function makeDraggable(handle, target, onEnd, onTap)
+    local dragging = false
+    local dragInput = nil
+    local startPos = nil
+    local startTargetPos = nil
+    local maxDistSq = 0
+
+    trackConn(handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragInput = input
+            startPos = input.Position
+            startTargetPos = target.Position
+            maxDistSq = 0
+        end
+    end))
+
+    trackConn(UserInputService.InputChanged:Connect(function(input)
+        if not dragging then
+            return
+        end
+        if input == dragInput or input.UserInputType == Enum.UserInputType.MouseMovement then
+            local delta = input.Position - startPos
+            local dSq = delta.X * delta.X + delta.Y * delta.Y
+            if dSq > maxDistSq then
+                maxDistSq = dSq
+            end
+            local cam = workspace.CurrentCamera
+            local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+            local s = (UI.Scale and UI.Scale.Scale) or 1
+            local maxX = math.max(8, math.floor(vp.X / s - target.AbsoluteSize.X / s - 6))
+            local maxY = math.max(8, math.floor(vp.Y / s - target.AbsoluteSize.Y / s - 6))
+            local nx = math.clamp(startTargetPos.X.Offset + delta.X / s, 6, maxX)
+            local ny = math.clamp(startTargetPos.Y.Offset + delta.Y / s, 6, maxY)
+            target.Position = UDim2.fromOffset(nx, ny)
+        end
+    end))
+
+    trackConn(UserInputService.InputEnded:Connect(function(input)
+        if dragging and (input == dragInput or input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+            dragging = false
+            dragInput = nil
+            if maxDistSq <= 49 then
+                if onTap then
+                    onTap()
+                end
+            elseif onEnd then
+                onEnd(target.Position)
+            end
+        end
+    end))
+end
+
+local function attachScreenGui(sg)
+    if type(gethui) == "function" then
+        local ok, hui = pcall(gethui)
+        if ok and typeof(hui) == "Instance" then
+            local okP = pcall(function() sg.Parent = hui end)
+            if okP and sg.Parent == hui then
+                return hui
+            end
+        end
+    end
+    local okCore, coreGui = pcall(function() return game:GetService("CoreGui") end)
+    if okCore and coreGui then
+        local okP = pcall(function() sg.Parent = coreGui end)
+        if okP and sg.Parent == coreGui then
+            return coreGui
+        end
+    end
+    local pg = LocalPlayer:WaitForChild("PlayerGui", 10)
+    if pg then
+        sg.Parent = pg
+    end
+    return pg
+end
+
+-- Remove stale Lobby UI
+do
+    local roots = { LocalPlayer:FindFirstChildOfClass("PlayerGui") }
+    if type(gethui) == "function" then
+        local ok, hui = pcall(gethui)
+        if ok and typeof(hui) == "Instance" then
+            table.insert(roots, hui)
+        end
+    end
+    pcall(function() table.insert(roots, game:GetService("CoreGui")) end)
+    for _, root in ipairs(roots) do
+        if root then
+            for _, ch in ipairs(root:GetChildren()) do
+                if ch:IsA("ScreenGui") and ch.Name == GUI_NAME then
+                    pcall(function() ch:Destroy() end)
+                end
+            end
+        end
+    end
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = GUI_NAME
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Enabled = true
+ScreenGui.DisplayOrder = 998
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.IgnoreGuiInset = false
+attachScreenGui(ScreenGui)
+table.insert(Hub.DestroyTargets, ScreenGui)
+
+local uiScale = Instance.new("UIScale")
+uiScale.Scale = 1
+uiScale.Parent = ScreenGui
+UI.Scale = uiScale
+
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = "Main"
+MainFrame.Size = UDim2.fromOffset(416, 528)
+MainFrame.Position = UDim2.fromOffset(24, 60)
+MainFrame.BackgroundColor3 = C.Bg
+MainFrame.BorderSizePixel = 0
+MainFrame.ClipsDescendants = true
+MainFrame.Parent = ScreenGui
+addCorner(MainFrame, 10)
+addStroke(MainFrame, C.Stroke, 1)
+UI.MainFrame = MainFrame
+
+-- Responsive Sizing for Small Phones / Medium Tablets / Large PC
+local function applyResponsiveLayout(useSavedPos)
+    local cam = workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+    if vp.X < 240 or vp.Y < 240 then
+        vp = Vector2.new(1280, 720)
+    end
+
+    local isTouch = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+    local winW, winH, scale
+
+    if vp.X < 620 or vp.Y < 480 then
+        -- Small mobile screen (portrait or compact landscape)
+        scale = 1
+        winW = math.clamp(math.floor(vp.X - 18), 290, 390)
+        winH = math.clamp(math.floor(vp.Y - 64), 300, 460)
+    elseif vp.X < 1024 then
+        -- Medium phone landscape / tablet
+        scale = isTouch and math.clamp(math.min(vp.X / 880, vp.Y / 560), 0.78, 1.0) or 0.92
+        winW = 396
+        winH = math.clamp(math.floor(vp.Y / scale - 72), 360, 510)
+    else
+        -- Large tablet / PC
+        scale = math.clamp(math.min(vp.X / 1280, vp.Y / 720), 0.85, 1.08)
+        winW = 420
+        winH = 540
+    end
+
+    uiScale.Scale = scale
+    MainFrame.Size = UDim2.fromOffset(winW, winH)
+
+    local uw = vp.X / scale
+    local uh = vp.Y / scale
+    local maxX = math.max(6, math.floor(uw - winW - 6))
+    local maxY = math.max(6, math.floor(uh - winH - 6))
+
+    if useSavedPos and type(Config.WindowX) == "number" and type(Config.WindowY) == "number"
+        and Config.WindowX >= 0 and Config.WindowX <= maxX
+        and Config.WindowY >= 0 and Config.WindowY <= maxY
+    then
+        MainFrame.Position = UDim2.fromOffset(math.floor(Config.WindowX), math.floor(Config.WindowY))
+    else
+        local px = math.clamp(MainFrame.Position.X.Offset, 6, maxX)
+        local py = math.clamp(MainFrame.Position.Y.Offset, 6, maxY)
+        if useSavedPos then
+            px = math.max(6, math.floor((uw - winW) * 0.5))
+            py = math.max(24, math.floor((uh - winH) * 0.5))
+        end
+        MainFrame.Position = UDim2.fromOffset(px, py)
+    end
+end
+
+applyResponsiveLayout(true)
+if workspace.CurrentCamera then
+    trackConn(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+        if isAlive() then
+            applyResponsiveLayout(false)
+        end
+    end))
+end
+
+-- Minimized Floating Pill
+local MiniPill = Instance.new("TextButton")
+MiniPill.Name = "MiniPill"
+MiniPill.Size = UDim2.fromOffset(224, 34)
+MiniPill.Position = UDim2.fromOffset(14, 70)
+MiniPill.BackgroundColor3 = C.Surface
+MiniPill.Font = Enum.Font.GothamSemibold
+MiniPill.TextSize = 11
+MiniPill.TextColor3 = C.Text
+MiniPill.Text = "FNTD Lobby  ·  $0"
+MiniPill.Visible = false
+MiniPill.AutoButtonColor = false
+MiniPill.Parent = ScreenGui
+addCorner(MiniPill, 17)
+addStroke(MiniPill, C.Accent, 1, 0.35)
+UI.MiniPill = MiniPill
+
+-- Top Header Bar
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 44)
+Header.BackgroundColor3 = C.Surface
+Header.BorderSizePixel = 0
+Header.Parent = MainFrame
+
+local HeaderLine = Instance.new("Frame")
+HeaderLine.Size = UDim2.new(1, 0, 0, 1)
+HeaderLine.Position = UDim2.new(0, 0, 1, -1)
+HeaderLine.BackgroundColor3 = C.Stroke
+HeaderLine.BorderSizePixel = 0
+HeaderLine.Parent = Header
+
+local TitleLbl = Instance.new("TextLabel")
+TitleLbl.Size = UDim2.new(0, 128, 0, 18)
+TitleLbl.Position = UDim2.fromOffset(12, 7)
+TitleLbl.BackgroundTransparency = 1
+TitleLbl.Font = Enum.Font.GothamBold
+TitleLbl.TextSize = 13
+TitleLbl.TextColor3 = C.Text
+TitleLbl.TextXAlignment = Enum.TextXAlignment.Left
+TitleLbl.Text = "FNTD Lobby"
+TitleLbl.Parent = Header
+
+local SubTitle = Instance.new("TextLabel")
+SubTitle.Size = UDim2.new(0, 145, 0, 14)
+SubTitle.Position = UDim2.fromOffset(12, 24)
+SubTitle.BackgroundTransparency = 1
+SubTitle.Font = Enum.Font.Gotham
+SubTitle.TextSize = 10
+SubTitle.TextColor3 = C.Muted
+SubTitle.TextXAlignment = Enum.TextXAlignment.Left
+SubTitle.Text = "Auto Summon · " .. ACCOUNT_NAME
+SubTitle.TextTruncate = Enum.TextTruncate.AtEnd
+SubTitle.Parent = Header
+
+local StatusDot = Instance.new("Frame")
+StatusDot.Size = UDim2.fromOffset(7, 7)
+StatusDot.Position = UDim2.new(1, -106, 0.5, -3)
+StatusDot.BackgroundColor3 = C.Muted
+StatusDot.BorderSizePixel = 0
+StatusDot.Parent = Header
+addCorner(StatusDot, 4)
+
+local MinBtn = Instance.new("TextButton")
+MinBtn.Size = UDim2.fromOffset(28, 26)
+MinBtn.Position = UDim2.new(1, -92, 0.5, -13)
+MinBtn.BackgroundColor3 = C.Row
+MinBtn.Font = Enum.Font.GothamBold
+MinBtn.TextSize = 14
+MinBtn.TextColor3 = C.Sub
+MinBtn.Text = "–"
+MinBtn.Parent = Header
+addCorner(MinBtn, 6)
+addStroke(MinBtn, C.Stroke, 1)
+
+local UnloadBtn = Instance.new("TextButton")
+UnloadBtn.Size = UDim2.fromOffset(52, 26)
+UnloadBtn.Position = UDim2.new(1, -59, 0.5, -13)
+UnloadBtn.BackgroundColor3 = Color3.fromRGB(58, 24, 28)
+UnloadBtn.Font = Enum.Font.GothamBold
+UnloadBtn.TextSize = 10
+UnloadBtn.TextColor3 = Color3.fromRGB(252, 165, 165)
+UnloadBtn.Text = "Unload"
+UnloadBtn.Parent = Header
+addCorner(UnloadBtn, 6)
+addStroke(UnloadBtn, Color3.fromRGB(122, 46, 52), 1)
+UI.UnloadBtn = UnloadBtn
+
+makeDraggable(Header, MainFrame, function(pos)
+    Config.WindowX = pos.X.Offset
+    Config.WindowY = pos.Y.Offset
+    saveLobbyConfig(true)
+end)
+
+local function setMinimized(state)
+    Hub.Minimized = state
+    MainFrame.Visible = not state
+    MiniPill.Visible = state
+end
+trackConn(MinBtn.MouseButton1Click:Connect(function() setMinimized(true) end))
+makeDraggable(MiniPill, MiniPill, nil, function() setMinimized(false) end)
+
+-- Tab Bar (Clean underline active indicator)
+local TabBar = Instance.new("Frame")
+TabBar.Size = UDim2.new(1, 0, 0, 36)
+TabBar.Position = UDim2.fromOffset(0, 44)
+TabBar.BackgroundColor3 = C.Surface
+TabBar.BorderSizePixel = 0
+TabBar.Parent = MainFrame
+
+local TabLine = Instance.new("Frame")
+TabLine.Size = UDim2.new(1, 0, 0, 1)
+TabLine.Position = UDim2.new(0, 0, 1, -1)
+TabLine.BackgroundColor3 = C.Stroke
+TabLine.BorderSizePixel = 0
+TabLine.Parent = TabBar
+
+local TabNames = { "Summon", "Auto-Sell", "Configs" }
+local TabButtons = {}
+local TabUnderlines = {}
+
+local Body = Instance.new("Frame")
+Body.Size = UDim2.new(1, 0, 1, -104)
+Body.Position = UDim2.fromOffset(0, 80)
+Body.BackgroundTransparency = 1
+Body.Parent = MainFrame
+
+local function switchTab(tabName)
+    Hub.ActiveTab = tabName
+    for _, name in ipairs(TabNames) do
+        local active = (name == tabName)
+        TabButtons[name].TextColor3 = active and C.Text or C.Muted
+        TabUnderlines[name].Visible = active
+        UI.Pages[name].Visible = active
+    end
+end
+
+for i, name in ipairs(TabNames) do
+    local w = 1 / #TabNames
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(w, 0, 1, 0)
+    btn.Position = UDim2.new((i - 1) * w, 0, 0, 0)
+    btn.BackgroundTransparency = 1
+    btn.Font = Enum.Font.GothamSemibold
+    btn.TextSize = 12
+    btn.TextColor3 = C.Muted
+    btn.Text = name
+    btn.Parent = TabBar
+    TabButtons[name] = btn
+
+    local ul = Instance.new("Frame")
+    ul.Size = UDim2.new(0.6, 0, 0, 2)
+    ul.Position = UDim2.new(0.2, 0, 1, -2)
+    ul.BackgroundColor3 = C.Accent
+    ul.BorderSizePixel = 0
+    ul.Visible = false
+    ul.Parent = btn
+    addCorner(ul, 1)
+    TabUnderlines[name] = ul
+
+    local page = Instance.new("ScrollingFrame")
+    page.Name = name .. "Page"
+    page.Size = UDim2.new(1, 0, 1, 0)
+    page.BackgroundTransparency = 1
+    page.BorderSizePixel = 0
+    page.ScrollBarThickness = 3
+    page.ScrollBarImageColor3 = C.Stroke
+    page.CanvasSize = UDim2.fromOffset(0, 0)
+    page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    page.Visible = false
+    page.Parent = Body
+
+    local pad = Instance.new("UIPadding")
+    pad.PaddingTop = UDim.new(0, 10)
+    pad.PaddingBottom = UDim.new(0, 12)
+    pad.PaddingLeft = UDim.new(0, 10)
+    pad.PaddingRight = UDim.new(0, 12)
+    pad.Parent = page
+
+    local lay = Instance.new("UIListLayout")
+    lay.Padding = UDim.new(0, 10)
+    lay.SortOrder = Enum.SortOrder.LayoutOrder
+    lay.Parent = page
+
+    UI.Pages[name] = page
+    trackConn(btn.MouseButton1Click:Connect(function() switchTab(name) end))
+end
+
+-- Footer Status Bar
+local Footer = Instance.new("Frame")
+Footer.Size = UDim2.new(1, 0, 0, 24)
+Footer.Position = UDim2.new(0, 0, 1, -24)
+Footer.BackgroundColor3 = C.Surface
+Footer.BorderSizePixel = 0
+Footer.Parent = MainFrame
+
+local FooterLine = Instance.new("Frame")
+FooterLine.Size = UDim2.new(1, 0, 0, 1)
+FooterLine.BackgroundColor3 = C.Stroke
+FooterLine.BorderSizePixel = 0
+FooterLine.Parent = Footer
+
+local FooterLabel = Instance.new("TextLabel")
+FooterLabel.Size = UDim2.new(1, -18, 1, 0)
+FooterLabel.Position = UDim2.fromOffset(10, 0)
+FooterLabel.BackgroundTransparency = 1
+FooterLabel.Font = Enum.Font.Gotham
+FooterLabel.TextSize = 10
+FooterLabel.TextColor3 = C.Sub
+FooterLabel.TextXAlignment = Enum.TextXAlignment.Left
+FooterLabel.TextTruncate = Enum.TextTruncate.AtEnd
+FooterLabel.Text = "Ready"
+FooterLabel.Parent = Footer
+UI.FooterLabel = FooterLabel
+
+-- Reusable UI Component Builders
+local function createCard(parent, title)
+    local card = Instance.new("Frame")
+    card.Size = UDim2.new(1, 0, 0, 0)
+    card.AutomaticSize = Enum.AutomaticSize.Y
+    card.BackgroundColor3 = C.Card
+    card.BorderSizePixel = 0
+    card.Parent = parent
+    addCorner(card, 8)
+    addStroke(card, C.Stroke, 1)
+
+    local pad = Instance.new("UIPadding")
+    pad.PaddingTop = UDim.new(0, 9)
+    pad.PaddingBottom = UDim.new(0, 10)
+    pad.PaddingLeft = UDim.new(0, 10)
+    pad.PaddingRight = UDim.new(0, 10)
+    pad.Parent = card
+
+    local lay = Instance.new("UIListLayout")
+    lay.Padding = UDim.new(0, 7)
+    lay.SortOrder = Enum.SortOrder.LayoutOrder
+    lay.Parent = card
+
+    if title and title ~= "" then
+        local hdr = Instance.new("TextLabel")
+        hdr.Size = UDim2.new(1, 0, 0, 14)
+        hdr.BackgroundTransparency = 1
+        hdr.Font = Enum.Font.GothamBold
+        hdr.TextSize = 10
+        hdr.TextColor3 = C.Muted
+        hdr.TextXAlignment = Enum.TextXAlignment.Left
+        hdr.Text = title:upper()
+        hdr.Parent = card
+    end
+
+    return card
+end
+
+local function addCheckRow(parent, labelText, initialState, onChange, activeCol)
+    local state = (initialState == true)
+    local row = Instance.new("TextButton")
+    row.Size = UDim2.new(1, 0, 0, 34)
+    row.BackgroundColor3 = C.Row
+    row.Text = ""
+    row.AutoButtonColor = false
+    row.Parent = parent
+    addCorner(row, 6)
+    local rs = addStroke(row, C.Stroke, 1)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -56, 1, 0)
+    lbl.Position = UDim2.fromOffset(10, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 12
+    lbl.TextColor3 = C.Text
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Text = labelText
+    lbl.Parent = row
+
+    local box = Instance.new("Frame")
+    box.Size = UDim2.fromOffset(22, 22)
+    box.Position = UDim2.new(1, -30, 0.5, -11)
+    box.BorderSizePixel = 0
+    box.Parent = row
+    addCorner(box, 5)
+    local bs = addStroke(box, C.Stroke, 1)
+
+    local mark = Instance.new("TextLabel")
+    mark.Size = UDim2.fromScale(1, 1)
+    mark.BackgroundTransparency = 1
+    mark.Font = Enum.Font.GothamBold
+    mark.TextSize = 12
+    mark.TextColor3 = Color3.new(1, 1, 1)
+    mark.Text = "✓"
+    mark.Parent = box
+
+    local function paint()
+        local col = activeCol or C.Green
+        box.BackgroundColor3 = state and col or C.Bg
+        bs.Color = state and col or C.Stroke
+        rs.Color = state and Color3.fromRGB(48, 86, 72) or C.Stroke
+        mark.Visible = state
+    end
+    paint()
+
+    trackConn(row.MouseButton1Click:Connect(function()
+        state = not state
+        paint()
+        if onChange then
+            onChange(state)
+        end
+    end))
+
+    return {
+        SetState = function(v)
+            state = (v == true)
+            paint()
+        end,
+    }
+end
+
+local function addStepperRow(parent, labelText, minV, maxV, stepV, initialV, formatFn, onChange)
+    local val = math.clamp(tonumber(initialV) or minV, minV, maxV)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 32)
+    row.BackgroundColor3 = C.Row
+    row.BorderSizePixel = 0
+    row.Parent = parent
+    addCorner(row, 6)
+    addStroke(row, C.Stroke, 1)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0.48, 0, 1, 0)
+    lbl.Position = UDim2.fromOffset(10, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 12
+    lbl.TextColor3 = C.Text
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Text = labelText
+    lbl.Parent = row
+
+    local minus = Instance.new("TextButton")
+    minus.Size = UDim2.fromOffset(26, 24)
+    minus.Position = UDim2.new(0.50, 0, 0.5, -12)
+    minus.BackgroundColor3 = C.Surface
+    minus.Font = Enum.Font.GothamBold
+    minus.TextSize = 13
+    minus.TextColor3 = C.Text
+    minus.Text = "-"
+    minus.Parent = row
+    addCorner(minus, 5)
+    addStroke(minus, C.Stroke, 1)
+
+    local read = Instance.new("TextLabel")
+    read.Size = UDim2.new(0.50, -64, 0, 24)
+    read.Position = UDim2.new(0.50, 29, 0.5, -12)
+    read.BackgroundColor3 = C.Bg
+    read.Font = Enum.Font.GothamBold
+    read.TextSize = 11
+    read.TextColor3 = C.Accent
+    read.Text = formatFn(val)
+    read.Parent = row
+    addCorner(read, 5)
+
+    local plus = Instance.new("TextButton")
+    plus.Size = UDim2.fromOffset(26, 24)
+    plus.Position = UDim2.new(1, -31, 0.5, -12)
+    plus.BackgroundColor3 = C.Surface
+    plus.Font = Enum.Font.GothamBold
+    plus.TextSize = 13
+    plus.TextColor3 = C.Text
+    plus.Text = "+"
+    plus.Parent = row
+    addCorner(plus, 5)
+    addStroke(plus, C.Stroke, 1)
+
+    local function applyDelta(d)
+        val = math.clamp(math.floor((val + d) * 100 + 0.5) / 100, minV, maxV)
+        read.Text = formatFn(val)
+        if onChange then
+            onChange(val)
+        end
+    end
+
+    trackConn(minus.MouseButton1Click:Connect(function() applyDelta(-stepV) end))
+    trackConn(plus.MouseButton1Click:Connect(function() applyDelta(stepV) end))
+
+    return {
+        SetValue = function(v)
+            val = math.clamp(tonumber(v) or minV, minV, maxV)
+            read.Text = formatFn(val)
+        end,
+    }
+end
+
+local function addSliderRow(parent, labelText, minV, maxV, initialV, formatFn, onCommit)
+    local val = math.clamp(math.floor((tonumber(initialV) or minV) + 0.5), minV, maxV)
+    local wrap = Instance.new("Frame")
+    wrap.Size = UDim2.new(1, 0, 0, 44)
+    wrap.BackgroundColor3 = C.Row
+    wrap.BorderSizePixel = 0
+    wrap.Parent = parent
+    addCorner(wrap, 6)
+    addStroke(wrap, C.Stroke, 1)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0.65, 0, 0, 18)
+    lbl.Position = UDim2.fromOffset(10, 4)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 12
+    lbl.TextColor3 = C.Text
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Text = labelText
+    lbl.Parent = wrap
+
+    local read = Instance.new("TextLabel")
+    read.Size = UDim2.new(0.32, -10, 0, 18)
+    read.Position = UDim2.new(0.68, 0, 0, 4)
+    read.BackgroundTransparency = 1
+    read.Font = Enum.Font.GothamBold
+    read.TextSize = 11
+    read.TextColor3 = C.Accent
+    read.TextXAlignment = Enum.TextXAlignment.Right
+    read.Text = formatFn(val)
+    read.Parent = wrap
+
+    local track = Instance.new("Frame")
+    track.Size = UDim2.new(1, -20, 0, 6)
+    track.Position = UDim2.fromOffset(10, 29)
+    track.BackgroundColor3 = C.Bg
+    track.BorderSizePixel = 0
+    track.Parent = wrap
+    addCorner(track, 3)
+
+    local fill = Instance.new("Frame")
+    local ratio = (val - minV) / math.max(1, maxV - minV)
+    fill.Size = UDim2.new(ratio, 0, 1, 0)
+    fill.BackgroundColor3 = C.Accent
+    fill.BorderSizePixel = 0
+    fill.Parent = track
+    addCorner(fill, 3)
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.fromOffset(14, 14)
+    knob.AnchorPoint = Vector2.new(0.5, 0.5)
+    knob.Position = UDim2.fromScale(ratio, 0.5)
+    knob.BackgroundColor3 = C.Text
+    knob.BorderSizePixel = 0
+    knob.Parent = track
+    addCorner(knob, 7)
+
+    local hit = Instance.new("TextButton")
+    hit.Size = UDim2.new(1, 0, 0, 24)
+    hit.Position = UDim2.fromOffset(0, 20)
+    hit.BackgroundTransparency = 1
+    hit.Text = ""
+    hit.Parent = wrap
+
+    local sliding = false
+    local function setFromX(absX)
+        local w = math.max(1, track.AbsoluteSize.X)
+        local r = math.clamp((absX - track.AbsolutePosition.X) / w, 0, 1)
+        val = math.floor(minV + r * (maxV - minV) + 0.5)
+        local snapped = (val - minV) / math.max(1, maxV - minV)
+        fill.Size = UDim2.new(snapped, 0, 1, 0)
+        knob.Position = UDim2.fromScale(snapped, 0.5)
+        read.Text = formatFn(val)
+    end
+
+    trackConn(hit.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            sliding = true
+            setFromX(input.Position.X)
+        end
+    end))
+    trackConn(UserInputService.InputChanged:Connect(function(input)
+        if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            setFromX(input.Position.X)
+        end
+    end))
+    trackConn(UserInputService.InputEnded:Connect(function(input)
+        if sliding and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+            sliding = false
+            if onCommit then
+                onCommit(val)
+            end
+        end
+    end))
+
+    return {
+        SetValue = function(v)
+            val = math.clamp(math.floor((tonumber(v) or minV) + 0.5), minV, maxV)
+            local r2 = (val - minV) / math.max(1, maxV - minV)
+            fill.Size = UDim2.new(r2, 0, 1, 0)
+            knob.Position = UDim2.fromScale(r2, 0.5)
+            read.Text = formatFn(val)
+        end,
+    }
+end
+
+-- ==================== TAB 1: SUMMON ====================
+local SummonPage = UI.Pages.Summon
+
+-- Live Stats Grid (Tokens / Storage / Pulls)
+local StatsRow = Instance.new("Frame")
+StatsRow.Size = UDim2.new(1, 0, 0, 52)
+StatsRow.BackgroundTransparency = 1
+StatsRow.Parent = SummonPage
+
+local StatsLay = Instance.new("UIListLayout")
+StatsLay.FillDirection = Enum.FillDirection.Horizontal
+StatsLay.Padding = UDim.new(0, 7)
+StatsLay.Parent = StatsRow
+
+local function makeStatTile(title, accent)
+    local tile = Instance.new("Frame")
+    tile.Size = UDim2.new(1 / 3, -5, 1, 0)
+    tile.BackgroundColor3 = C.Card
+    tile.BorderSizePixel = 0
+    tile.Parent = StatsRow
+    addCorner(tile, 8)
+    addStroke(tile, C.Stroke, 1)
+
+    local tLbl = Instance.new("TextLabel")
+    tLbl.Size = UDim2.new(1, -12, 0, 14)
+    tLbl.Position = UDim2.fromOffset(8, 8)
+    tLbl.BackgroundTransparency = 1
+    tLbl.Font = Enum.Font.GothamBold
+    tLbl.TextSize = 9
+    tLbl.TextColor3 = C.Muted
+    tLbl.TextXAlignment = Enum.TextXAlignment.Left
+    tLbl.Text = title:upper()
+    tLbl.Parent = tile
+
+    local vLbl = Instance.new("TextLabel")
+    vLbl.Size = UDim2.new(1, -12, 0, 22)
+    vLbl.Position = UDim2.fromOffset(8, 23)
+    vLbl.BackgroundTransparency = 1
+    vLbl.Font = Enum.Font.GothamBold
+    vLbl.TextSize = 15
+    vLbl.TextColor3 = accent or C.Text
+    vLbl.TextXAlignment = Enum.TextXAlignment.Left
+    vLbl.Text = "0"
+    vLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    vLbl.Parent = tile
+    return vLbl
+end
+
+local TokensValLbl = makeStatTile("Tokens", C.Amber)
+local StorageValLbl = makeStatTile("Storage", C.Text)
+local PullsValLbl = makeStatTile("Pulls", C.Green)
+
+-- Pity Progress Card
+local PityCard = Instance.new("Frame")
+PityCard.Size = UDim2.new(1, 0, 0, 38)
+PityCard.BackgroundColor3 = C.Card
+PityCard.BorderSizePixel = 0
+PityCard.Parent = SummonPage
+addCorner(PityCard, 8)
+addStroke(PityCard, C.Stroke, 1)
+
+local PityText = Instance.new("TextLabel")
+PityText.Size = UDim2.new(0.68, 0, 0, 16)
+PityText.Position = UDim2.fromOffset(10, 5)
+PityText.BackgroundTransparency = 1
+PityText.Font = Enum.Font.GothamSemibold
+PityText.TextSize = 11
+PityText.TextColor3 = RARITY_COLORS[PITY_RARITY] or C.Amber
+PityText.TextXAlignment = Enum.TextXAlignment.Left
+PityText.Text = PITY_RARITY .. " Pity: 0 / " .. tostring(PITY_MAX)
+PityText.Parent = PityCard
+
+local ActiveDelSummary = Instance.new("TextLabel")
+ActiveDelSummary.Size = UDim2.new(0.32, -10, 0, 16)
+ActiveDelSummary.Position = UDim2.new(0.68, 0, 0, 5)
+ActiveDelSummary.BackgroundTransparency = 1
+ActiveDelSummary.Font = Enum.Font.Gotham
+ActiveDelSummary.TextSize = 10
+ActiveDelSummary.TextColor3 = C.Muted
+ActiveDelSummary.TextXAlignment = Enum.TextXAlignment.Right
+ActiveDelSummary.Text = "Auto-Sell: Off"
+ActiveDelSummary.TextTruncate = Enum.TextTruncate.AtEnd
+ActiveDelSummary.Parent = PityCard
+
+local PityTrack = Instance.new("Frame")
+PityTrack.Size = UDim2.new(1, -20, 0, 6)
+PityTrack.Position = UDim2.fromOffset(10, 25)
+PityTrack.BackgroundColor3 = C.Bg
+PityTrack.BorderSizePixel = 0
+PityTrack.Parent = PityCard
+addCorner(PityTrack, 3)
+
+local PityFill = Instance.new("Frame")
+PityFill.Size = UDim2.new(0, 0, 1, 0)
+PityFill.BackgroundColor3 = RARITY_COLORS[PITY_RARITY] or C.Amber
+PityFill.BorderSizePixel = 0
+PityFill.Parent = PityTrack
+addCorner(PityFill, 3)
+
+-- Auto Summon Controls Card
+local CtrlCard = createCard(SummonPage, "Auto Summon")
+
+Hub.UIControls.AutoSummon = addCheckRow(CtrlCard, "Auto Summon", Config.AutoSummon, function(state)
+    Config.AutoSummon = state
+    saveLobbyConfig()
+    addLog("Auto Summon -> " .. (state and "ON" or "OFF"))
+    uiRefreshAll()
+end, C.Green)
+
+-- Segmented Pull Amount Selector (dynamic from Shared.Config.Summon.Costs: 1, 10, etc.)
+local AmtRow = Instance.new("Frame")
+AmtRow.Size = UDim2.new(1, 0, 0, 34)
+AmtRow.BackgroundTransparency = 1
+AmtRow.Parent = CtrlCard
+
+local AmtLay = Instance.new("UIListLayout")
+AmtLay.FillDirection = Enum.FillDirection.Horizontal
+AmtLay.Padding = UDim.new(0, 6)
+AmtLay.Parent = AmtRow
+
+local AmtButtons = {}
+local AmtStrokes = {}
+
+local function paintAmtButtons()
+    for _, n in ipairs(SUMMON_AMOUNTS) do
+        local selected = (Config.SummonAmount == n)
+        AmtButtons[n].BackgroundColor3 = selected and Color3.fromRGB(30, 56, 98) or C.Row
+        AmtButtons[n].TextColor3 = selected and C.Text or C.Sub
+        AmtStrokes[n].Color = selected and C.Accent or C.Stroke
+    end
+end
+
+for _, n in ipairs(SUMMON_AMOUNTS) do
+    local cost = SUMMON_COSTS[n] or 0
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1 / #SUMMON_AMOUNTS, -3, 1, 0)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 12
+    btn.Text = string.format("%dx  ($%s)", n, formatNum(cost))
+    btn.Parent = AmtRow
+    addCorner(btn, 6)
+    AmtButtons[n] = btn
+    AmtStrokes[n] = addStroke(btn, C.Stroke, 1)
+
+    trackConn(btn.MouseButton1Click:Connect(function()
+        Config.SummonAmount = n
+        paintAmtButtons()
+        saveLobbyConfig()
+        addLog("Summon amount -> " .. tostring(n) .. "x")
+    end))
+end
+paintAmtButtons()
+
+Hub.UIControls.SummonAmount = {
+    SetValue = function(v)
+        if SUMMON_COSTS[v] then
+            Config.SummonAmount = v
+            paintAmtButtons()
+        end
+    end,
+}
+
+Hub.UIControls.FallbackSingle = addCheckRow(CtrlCard, "Drop to 1x if low Tokens", Config.FallbackSingle, function(state)
+    Config.FallbackSingle = state
+    saveLobbyConfig()
+end, C.Accent)
+
+-- Manual Summon Buttons
+local ManualRow = Instance.new("Frame")
+ManualRow.Size = UDim2.new(1, 0, 0, 32)
+ManualRow.BackgroundTransparency = 1
+ManualRow.Parent = CtrlCard
+
+local ManualLay = Instance.new("UIListLayout")
+ManualLay.FillDirection = Enum.FillDirection.Horizontal
+ManualLay.Padding = UDim.new(0, 6)
+ManualLay.Parent = ManualRow
+
+for _, n in ipairs(SUMMON_AMOUNTS) do
+    local mb = Instance.new("TextButton")
+    mb.Size = UDim2.new(1 / #SUMMON_AMOUNTS, -3, 1, 0)
+    mb.BackgroundColor3 = (n == SUMMON_AMOUNTS[#SUMMON_AMOUNTS]) and Color3.fromRGB(28, 102, 72) or C.Row
+    mb.Font = Enum.Font.GothamBold
+    mb.TextSize = 11
+    mb.TextColor3 = Color3.new(1, 1, 1)
+    mb.Text = "Roll " .. tostring(n) .. "x Now"
+    mb.Parent = ManualRow
+    addCorner(mb, 6)
+    addStroke(mb, (n == SUMMON_AMOUNTS[#SUMMON_AMOUNTS]) and C.Green or C.Stroke, 1)
+    trackConn(mb.MouseButton1Click:Connect(function()
+        spawnTracked(function()
+            performSummon(n, false)
+        end)
+    end))
+end
+
+-- Current Banner Card
+local BannerCard = createCard(SummonPage, "Current Banner")
+local BannerTop = Instance.new("Frame")
+BannerTop.Size = UDim2.new(1, 0, 0, 16)
+BannerTop.BackgroundTransparency = 1
+BannerTop.Parent = BannerCard
+
+local LuckLbl = Instance.new("TextLabel")
+LuckLbl.Size = UDim2.new(0.55, 0, 1, 0)
+LuckLbl.BackgroundTransparency = 1
+LuckLbl.Font = Enum.Font.GothamSemibold
+LuckLbl.TextSize = 11
+LuckLbl.TextColor3 = C.Green
+LuckLbl.TextXAlignment = Enum.TextXAlignment.Left
+LuckLbl.Text = "Luck: 1x"
+LuckLbl.Parent = BannerTop
+
+local TimerLbl = Instance.new("TextLabel")
+TimerLbl.Size = UDim2.new(0.45, 0, 1, 0)
+TimerLbl.Position = UDim2.new(0.55, 0, 0, 0)
+TimerLbl.BackgroundTransparency = 1
+TimerLbl.Font = Enum.Font.GothamSemibold
+TimerLbl.TextSize = 11
+TimerLbl.TextColor3 = C.Sub
+TimerLbl.TextXAlignment = Enum.TextXAlignment.Right
+TimerLbl.Text = "Resets in --:--"
+TimerLbl.Parent = BannerTop
+
+local BannerRows = {}
+for _, r in ipairs(RARITY_LIST) do
+    local col = RARITY_COLORS[r.name] or C.Sub
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 24)
+    row.BackgroundColor3 = C.Row
+    row.BorderSizePixel = 0
+    row.Parent = BannerCard
+    addCorner(row, 5)
+
+    local dot = Instance.new("Frame")
+    dot.Size = UDim2.fromOffset(6, 14)
+    dot.Position = UDim2.fromOffset(6, 5)
+    dot.BackgroundColor3 = col
+    dot.BorderSizePixel = 0
+    dot.Parent = row
+    addCorner(dot, 3)
+
+    local unitLbl = Instance.new("TextLabel")
+    unitLbl.Size = UDim2.new(1, -138, 1, 0)
+    unitLbl.Position = UDim2.fromOffset(18, 0)
+    unitLbl.BackgroundTransparency = 1
+    unitLbl.Font = Enum.Font.GothamMedium
+    unitLbl.TextSize = 11
+    unitLbl.TextColor3 = C.Text
+    unitLbl.TextXAlignment = Enum.TextXAlignment.Left
+    unitLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    unitLbl.Text = r.name
+    unitLbl.Parent = row
+
+    local tagLbl = Instance.new("TextLabel")
+    tagLbl.Size = UDim2.fromOffset(62, 24)
+    tagLbl.Position = UDim2.new(1, -118, 0, 0)
+    tagLbl.BackgroundTransparency = 1
+    tagLbl.Font = Enum.Font.GothamBold
+    tagLbl.TextSize = 9
+    tagLbl.TextColor3 = col
+    tagLbl.TextXAlignment = Enum.TextXAlignment.Right
+    tagLbl.Text = r.name:upper()
+    tagLbl.Parent = row
+
+    local pctLbl = Instance.new("TextLabel")
+    pctLbl.Size = UDim2.fromOffset(48, 24)
+    pctLbl.Position = UDim2.new(1, -54, 0, 0)
+    pctLbl.BackgroundTransparency = 1
+    pctLbl.Font = Enum.Font.GothamBold
+    pctLbl.TextSize = 10
+    pctLbl.TextColor3 = C.Sub
+    pctLbl.TextXAlignment = Enum.TextXAlignment.Right
+    pctLbl.Text = formatPct(r.chance)
+    pctLbl.Parent = row
+
+    BannerRows[r.name] = { unit = unitLbl, pct = pctLbl }
+end
+
+uiRefreshBanner = function()
+    if not isAlive() then
+        return
+    end
+    local luck = Hub.BannerLuck or 1
+    local weights = Hub.BannerWeights
+    LuckLbl.Text = string.format("Luck: %sx", tostring(math.floor(luck * 100 + 0.5) / 100))
+    for _, r in ipairs(RARITY_LIST) do
+        local refs = BannerRows[r.name]
+        if refs then
+            refs.unit.Text = tostring(Hub.CurrentBanner[r.name] or "—")
+            refs.pct.Text = formatPct((weights and weights[r.name]) or r.chance)
+        end
+    end
+end
+
+-- ==================== TAB 2: AUTO-SELL (AUTO-DELETE) ====================
+local SellPage = UI.Pages["Auto-Sell"]
+local SellCard = createCard(SellPage, "Server Auto-Sell on Summon")
+
+local SellHint = Instance.new("TextLabel")
+SellHint.Size = UDim2.new(1, 0, 0, 28)
+SellHint.BackgroundTransparency = 1
+SellHint.Font = Enum.Font.Gotham
+SellHint.TextSize = 10
+SellHint.TextColor3 = C.Sub
+SellHint.TextWrapped = true
+SellHint.TextXAlignment = Enum.TextXAlignment.Left
+SellHint.Text = "Uses the game's built-in AutoDelete toggle. Default is all off; toggles apply immediately to this account."
+SellHint.Parent = SellCard
+
+for _, r in ipairs(RARITY_LIST) do
+    local col = RARITY_COLORS[r.name] or C.Sub
+    local locked = (r.name == PITY_RARITY)
+    local sellVal = SELL_VALUES[r.name]
+
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, 0, 0, 38)
+    btn.BackgroundColor3 = C.Row
+    btn.Text = ""
+    btn.AutoButtonColor = false
+    btn.Parent = SellCard
+    addCorner(btn, 7)
+    local stroke = addStroke(btn, C.Stroke, 1)
+
+    local bar = Instance.new("Frame")
+    bar.Size = UDim2.fromOffset(5, 22)
+    bar.Position = UDim2.fromOffset(8, 8)
+    bar.BackgroundColor3 = col
+    bar.BorderSizePixel = 0
+    bar.Parent = btn
+    addCorner(bar, 3)
+
+    local nameLbl = Instance.new("TextLabel")
+    nameLbl.Size = UDim2.new(0.55, 0, 1, 0)
+    nameLbl.Position = UDim2.fromOffset(20, 0)
+    nameLbl.BackgroundTransparency = 1
+    nameLbl.Font = Enum.Font.GothamSemibold
+    nameLbl.TextSize = 12
+    nameLbl.TextColor3 = locked and C.Muted or C.Text
+    nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+    nameLbl.Text = r.name .. (sellVal and ("  (+$" .. tostring(sellVal) .. ")") or "")
+    nameLbl.Parent = btn
+
+    local badge = Instance.new("TextLabel")
+    badge.Size = UDim2.fromOffset(74, 22)
+    badge.Position = UDim2.new(1, -82, 0.5, -11)
+    badge.BackgroundColor3 = C.Bg
+    badge.Font = Enum.Font.GothamBold
+    badge.TextSize = 10
+    badge.TextColor3 = C.Muted
+    badge.Text = locked and "PROTECTED" or "OFF"
+    badge.Parent = btn
+    addCorner(badge, 5)
+    local badgeStroke = addStroke(badge, C.Stroke, 1)
+
+    Hub.AutoDeleteChips[r.name] = {
+        btn = btn,
+        stroke = stroke,
+        badge = badge,
+        badgeStroke = badgeStroke,
+        col = col,
+        locked = locked,
+    }
+
+    if not locked then
+        trackConn(btn.MouseButton1Click:Connect(function()
+            toggleAutoDeleteRarity(r.name)
+        end))
+    end
+end
+
+local ClearAllSellBtn = Instance.new("TextButton")
+ClearAllSellBtn.Size = UDim2.new(1, 0, 0, 30)
+ClearAllSellBtn.BackgroundColor3 = C.Row
+ClearAllSellBtn.Font = Enum.Font.GothamSemibold
+ClearAllSellBtn.TextSize = 11
+ClearAllSellBtn.TextColor3 = C.Sub
+ClearAllSellBtn.Text = "Disable All Auto-Sell"
+ClearAllSellBtn.Parent = SellCard
+addCorner(ClearAllSellBtn, 6)
+addStroke(ClearAllSellBtn, C.Stroke, 1)
+trackConn(ClearAllSellBtn.MouseButton1Click:Connect(function()
+    local active = getActiveAutoDeleteList()
+    if #active == 0 then
+        addLog("Auto-Sell is already off for all rarities.")
+        return
+    end
+    for _, rName in ipairs(active) do
+        toggleAutoDeleteRarity(rName)
+        task.wait(0.12)
+    end
+end))
+
+uiRefreshAutoDelete = function()
+    if not isAlive() then
+        return
+    end
+    for rName, ref in pairs(Hub.AutoDeleteChips) do
+        if ref.locked then
+            ref.badge.Text = "PROTECTED"
+            ref.badge.TextColor3 = C.Muted
+            ref.badge.BackgroundColor3 = C.Bg
+            ref.badgeStroke.Color = C.Stroke
+        else
+            local on = isAutoDeleteEnabled(rName)
+            ref.badge.Text = on and "SELLING" or "OFF"
+            ref.badge.TextColor3 = on and Color3.new(1, 1, 1) or C.Muted
+            ref.badge.BackgroundColor3 = on and Color3.fromRGB(162, 48, 52) or C.Bg
+            ref.badgeStroke.Color = on and C.Red or C.Stroke
+            ref.stroke.Color = on and Color3.fromRGB(130, 48, 52) or C.Stroke
+        end
+    end
+    local active = getActiveAutoDeleteList()
+    if #active == 0 then
+        ActiveDelSummary.Text = "Auto-Sell: Off"
+        ActiveDelSummary.TextColor3 = C.Muted
+    else
+        ActiveDelSummary.Text = "Sell: " .. table.concat(active, ", ")
+        ActiveDelSummary.TextColor3 = C.Red
+    end
+end
+
+-- ==================== TAB 3: CONFIGS & LOGS ====================
+local ConfigsPage = UI.Pages.Configs
+
+local AcctCard = createCard(ConfigsPage, "Account")
+local AcctLbl = Instance.new("TextLabel")
+AcctLbl.Size = UDim2.new(1, 0, 0, 26)
+AcctLbl.BackgroundColor3 = C.Row
+AcctLbl.Font = Enum.Font.GothamMedium
+AcctLbl.TextSize = 11
+AcctLbl.TextColor3 = C.Green
+AcctLbl.TextXAlignment = Enum.TextXAlignment.Left
+AcctLbl.Text = "  " .. ACCOUNT_NAME .. "  (" .. ACCOUNT_ID .. ")"
+AcctLbl.Parent = AcctCard
+addCorner(AcctLbl, 5)
+addStroke(AcctLbl, C.Stroke, 1)
+
+addCheckRow(AcctCard, "Sync Settings", Config.SyncSettings, function(state)
+    Config.SyncSettings = state
+    saveLobbyConfig(true)
+    if state then
+        if not applySharedLobbySettings(true) then
+            publishSharedLobbySettings()
+        end
+        addLog("Sync Settings -> ON")
+    else
+        addLog("Sync Settings -> OFF")
+    end
+end, C.Accent)
+
+local SysCard = createCard(ConfigsPage, "System")
+
+Hub.UIControls.AutoExecute = addCheckRow(SysCard, "Auto Execute", initialLoaderCfg.autoExecute, function(state)
+    local cfg = readLoaderSettings()
+    cfg.autoExecute = state
+    saveLoaderSettings(cfg)
+    if Config.SyncSettings then
+        publishSharedLobbySettings()
+    end
+    if state then
+        armTeleportReloadIfEnabled(true)
+        addLog("Auto Execute -> ON")
+    else
+        addLog("Auto Execute -> OFF")
+    end
+end, C.Accent)
+
+Hub.UIControls.LoadDelaySec = addSliderRow(SysCard, "Load Delay", 2, 45, initialLoaderCfg.loadDelaySec, function(v)
+    return tostring(math.floor(v)) .. "s"
+end, function(v)
+    local cfg = readLoaderSettings()
+    cfg.loadDelaySec = v
+    saveLoaderSettings(cfg)
+    if Config.SyncSettings then
+        publishSharedLobbySettings()
+    end
+    addLog("Load Delay -> " .. tostring(v) .. "s")
+end)
+
+Hub.UIControls.AntiAFK = addCheckRow(SysCard, "Anti-AFK", Config.AntiAFK, function(state)
+    Config.AntiAFK = state
+    saveLobbyConfig()
+end, C.Green)
+
+local LogCard = createCard(ConfigsPage, "Logs")
+local LogScroll = Instance.new("ScrollingFrame")
+LogScroll.Size = UDim2.new(1, 0, 0, 148)
+LogScroll.BackgroundColor3 = C.Bg
+LogScroll.BorderSizePixel = 0
+LogScroll.ScrollBarThickness = 3
+LogScroll.ScrollBarImageColor3 = C.Stroke
+LogScroll.CanvasSize = UDim2.fromOffset(0, 0)
+LogScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+LogScroll.Parent = LogCard
+addCorner(LogScroll, 6)
+addStroke(LogScroll, C.Stroke, 1)
+
+local LogBox = Instance.new("TextLabel")
+LogBox.Size = UDim2.new(1, -12, 0, 0)
+LogBox.Position = UDim2.fromOffset(6, 6)
+LogBox.AutomaticSize = Enum.AutomaticSize.Y
+LogBox.BackgroundTransparency = 1
+LogBox.Font = Enum.Font.Code
+LogBox.TextSize = 10
+LogBox.TextColor3 = C.Sub
+LogBox.TextXAlignment = Enum.TextXAlignment.Left
+LogBox.TextYAlignment = Enum.TextYAlignment.Top
+LogBox.TextWrapped = true
+LogBox.Text = ""
+LogBox.Parent = LogScroll
+
+local LogBtnRow = Instance.new("Frame")
+LogBtnRow.Size = UDim2.new(1, 0, 0, 28)
+LogBtnRow.BackgroundTransparency = 1
+LogBtnRow.Parent = LogCard
+
+local CopyBtn = Instance.new("TextButton")
+CopyBtn.Size = UDim2.new(0.5, -3, 1, 0)
+CopyBtn.BackgroundColor3 = Color3.fromRGB(30, 56, 98)
+CopyBtn.Font = Enum.Font.GothamBold
+CopyBtn.TextSize = 11
+CopyBtn.TextColor3 = Color3.new(1, 1, 1)
+CopyBtn.Text = "Copy"
+CopyBtn.Parent = LogBtnRow
+addCorner(CopyBtn, 6)
+addStroke(CopyBtn, C.Accent, 1)
+
+local ClearBtn = Instance.new("TextButton")
+ClearBtn.Size = UDim2.new(0.5, -3, 1, 0)
+ClearBtn.Position = UDim2.new(0.5, 3, 0, 0)
+ClearBtn.BackgroundColor3 = C.Row
+ClearBtn.Font = Enum.Font.GothamBold
+ClearBtn.TextSize = 11
+ClearBtn.TextColor3 = C.Text
+ClearBtn.Text = "Clear"
+ClearBtn.Parent = LogBtnRow
+addCorner(ClearBtn, 6)
+addStroke(ClearBtn, C.Stroke, 1)
+
+trackConn(CopyBtn.MouseButton1Click:Connect(function()
+    local txt = table.concat(Hub.Logs, "\n")
+    if copyToClipboard(txt) then
+        addLog("Copied " .. tostring(#Hub.Logs) .. " lines.")
+    else
+        addLog("Clipboard unavailable.")
+    end
+end))
+trackConn(ClearBtn.MouseButton1Click:Connect(function()
+    table.clear(Hub.Logs)
+    uiRefreshLogs()
+end))
+
+uiRefreshLogs = function()
+    if not isAlive() then
+        return
+    end
+    LogBox.Text = table.concat(Hub.Logs, "\n")
+    if #Hub.Logs > 0 then
+        FooterLabel.Text = Hub.Logs[#Hub.Logs]
+    end
+end
+
+uiRefreshAll = function()
+    if not isAlive() then
+        return
+    end
+    local data = getPlayerData()
+    local tokens = getTokens(data)
+    local curStor, maxStor = getStorageInfo(data)
+    local pity = math.clamp(getPity(data), 0, PITY_MAX)
+
+    TokensValLbl.Text = "$" .. formatNum(tokens)
+    StorageValLbl.Text = maxStor > 0 and (tostring(curStor) .. "/" .. tostring(maxStor)) or tostring(curStor)
+    PullsValLbl.Text = tostring(Hub.SessionPulls)
+
+    PityText.Text = string.format("%s Pity: %d / %d", PITY_RARITY, pity, PITY_MAX)
+    PityFill.Size = UDim2.new(pity / PITY_MAX, 0, 1, 0)
+
+    StatusDot.BackgroundColor3 = Hub.Summoning and C.Amber or (Config.AutoSummon and C.Green or C.Muted)
+    MiniPill.Text = string.format("$%s  |  %d/%d  |  %s", formatNum(tokens), pity, PITY_MAX, Config.AutoSummon and "ON" or "IDLE")
+
+    local utc = os.date("!*t")
+    TimerLbl.Text = string.format("Resets %02d:%02d", 59 - utc.min, 59 - utc.sec)
+end
+
+switchTab("Summon")
+end
+
+initUI()
+
+-- Unload Cleanup
+function Hub:Unload(opts)
+    if not self.Alive then
+        return
+    end
+    local fromReload = type(opts) == "table" and opts.fromReload == true
+    self.Alive = false
+
+    for _, conn in ipairs(self.Connections) do
+        pcall(function() conn:Disconnect() end)
+    end
+    table.clear(self.Connections)
+
+    for _, co in ipairs(self.Threads) do
+        pcall(task.cancel, co)
+    end
+    table.clear(self.Threads)
+
+    for _, inst in ipairs(self.DestroyTargets) do
+        if inst and inst.Parent then
+            pcall(function() inst:Destroy() end)
+        end
+    end
+    table.clear(self.DestroyTargets)
+
+    if not fromReload then
+        local cfg = readLoaderSettings()
+        cfg.userUnloaded = true
+        saveLoaderSettings(cfg)
+    end
+
+    if ENV.FNTD_Alt_Lobby == self then
+        ENV.FNTD_Alt_Lobby = nil
+    end
+end
+
+trackConn(UI.UnloadBtn.MouseButton1Click:Connect(function()
+    Hub:Unload({ fromReload = false })
+end))
+
+-- Anti-AFK
+trackConn(LocalPlayer.Idled:Connect(function()
+    if not isAlive() or not Config.AntiAFK then
+        return
+    end
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end)
+end))
+
+-- Dedicated UI Refresh Loop (kept isolated from RemoteFunction / ModuleScript calls)
+spawnTracked(function()
+    while isAlive() do
+        if Hub.UIDirty then
+            Hub.UIDirty = false
+            pcall(uiRefreshBanner)
+            pcall(uiRefreshAutoDelete)
+            pcall(uiRefreshAll)
+            pcall(uiRefreshLogs)
+        else
+            pcall(uiRefreshAll)
+        end
+        task.wait(0.4)
+    end
+end)
+
+-- Initial Data Pull & Background Loop
+spawnTracked(function()
+    pcall(refreshBannerFromServer)
+    addLog(string.format("Ready (%s | Tokens: $%s | Auto-Summon: %s)", ACCOUNT_NAME, formatNum(getTokens()), Config.AutoSummon and "ON" or "OFF"))
+    Hub.UIDirty = true
+
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = "FNTD Lobby",
+            Text = "Loaded (" .. ACCOUNT_NAME .. ")",
+            Duration = 3,
+        })
+    end)
+
+    local lastSync = os.clock()
+    local lastBanner = os.clock()
+    local lastAfk = os.clock()
+
+    while isAlive() do
+        pcall(hookAutoDeleteFolder)
+
+        if Config.SyncSettings and (os.clock() - lastSync) >= 1.0 then
+            lastSync = os.clock()
+            pcall(applySharedLobbySettings, false)
+        end
+
+        if Config.AntiAFK and (os.clock() - lastAfk) >= 90 then
+            lastAfk = os.clock()
+            pcall(function()
+                VirtualUser:CaptureController()
+                VirtualUser:ClickButton2(Vector2.new())
+            end)
+        end
+
+        if (os.clock() - lastBanner) >= 60 then
+            lastBanner = os.clock()
+            pcall(refreshBannerFromServer)
+        end
+
+        if Config.AutoSummon and not Hub.Summoning then
+            local elapsed = os.clock() - (Hub.LastSummonAt or 0)
+            if elapsed >= math.max(1.0, BASE_COOLDOWN + 0.25) then
+                pcall(performSummon, Config.SummonAmount, true)
+            end
+        end
+
+        Hub.UIDirty = true
+        task.wait(0.5)
+    end
+end)
