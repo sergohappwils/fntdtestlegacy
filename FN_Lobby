@@ -825,46 +825,45 @@ local function performSummon(requestedAmount, fromAuto)
         cost = SUMMON_COSTS[amt] or 100
     end
 
+    if spendable < cost and fromAuto and Config.FallbackSingle and amt > 1 and SUMMON_COSTS[1] and spendable >= SUMMON_COSTS[1] then
+        amt = 1
+        cost = SUMMON_COSTS[1]
+    end
+
+    -- Never stop Auto-Summon locally for low Tokens or full Storage: keep retrying server while ON.
+    local nowClk = os.clock()
     if spendable < cost then
-        if fromAuto and Config.FallbackSingle and amt > 1 and SUMMON_COSTS[1] and spendable >= SUMMON_COSTS[1] then
-            amt = 1
-            cost = SUMMON_COSTS[1]
-        else
-            local needMsg = string.format("Need %s Tokens (have %s)", formatNum(cost), formatNum(tokens))
-            Hub.LastNotice = needMsg
-            if not fromAuto then
-                addLog(needMsg)
-            end
-            return false, needMsg
+        local needMsg = string.format("Low Tokens ($%s / $%s) — retrying while ON", formatNum(tokens), formatNum(cost))
+        Hub.LastNotice = needMsg
+        if not fromAuto or (nowClk - (Hub.LastLowWarnAt or 0)) >= 25 then
+            Hub.LastLowWarnAt = nowClk
+            addLog(needMsg)
         end
     end
 
-    if maxStor > 0 then
-        local freeSlots = maxStor - curStor
-        local autoDelActive = (#getActiveAutoDeleteList() > 0)
-        if freeSlots <= 0 and not autoDelActive then
-            local fullMsg = string.format("Storage full (%d/%d). Enable Auto-Sell or free space.", curStor, maxStor)
-            Hub.LastNotice = fullMsg
-            if not fromAuto or Hub.LastStorageWarn ~= fullMsg then
-                Hub.LastStorageWarn = fullMsg
-                addLog(fullMsg)
-            end
-            return false, fullMsg
+    if maxStor > 0 and curStor >= maxStor and #getActiveAutoDeleteList() == 0 then
+        local fullMsg = string.format("Storage %d/%d (Auto-Sell off) — retrying while ON", curStor, maxStor)
+        Hub.LastNotice = fullMsg
+        if not fromAuto or (nowClk - (Hub.LastStorageWarnAt or 0)) >= 25 then
+            Hub.LastStorageWarnAt = nowClk
+            addLog(fullMsg)
         end
-        Hub.LastStorageWarn = nil
     end
 
     Hub.Summoning = true
-    Hub.LastSummonAt = os.clock()
+    Hub.LastSummonAt = nowClk
     Hub.UIDirty = true
 
     local ok, result = pcall(HatchRemote.InvokeServer, HatchRemote, amt)
     Hub.Summoning = false
 
     if not ok then
-        local errTxt = "Summon error: " .. tostring(result)
+        local errTxt = "Summon error (retrying): " .. tostring(result)
         Hub.LastNotice = errTxt
-        addLog(errTxt)
+        if not fromAuto or (nowClk - (Hub.LastErrWarnAt or 0)) >= 15 then
+            Hub.LastErrWarnAt = nowClk
+            addLog(errTxt)
+        end
         Hub.UIDirty = true
         return false, errTxt
     end
@@ -897,9 +896,12 @@ local function performSummon(requestedAmount, fromAuto)
         Hub.UIDirty = true
         return true, msg
     else
-        local failMsg = "Server returned empty pull (cooldown, low Tokens, or full storage)."
+        local failMsg = "Empty pull (low Tokens, full storage, or cooldown) — retrying"
         Hub.LastNotice = failMsg
-        addLog(failMsg)
+        if not fromAuto or (nowClk - (Hub.LastEmptyWarnAt or 0)) >= 15 then
+            Hub.LastEmptyWarnAt = nowClk
+            addLog(failMsg)
+        end
         Hub.UIDirty = true
         return false, failMsg
     end
@@ -1122,7 +1124,7 @@ addCorner(MainFrame, 10)
 addStroke(MainFrame, C.Stroke, 1)
 UI.MainFrame = MainFrame
 
--- Responsive Sizing for Small Phones / Medium Tablets / Large PC
+-- Responsive Sizing: single crisp logical canvas scaled proportionally for Phone / Tablet / PC
 local function applyResponsiveLayout(useSavedPos)
     local cam = workspace.CurrentCamera
     local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
@@ -1130,25 +1132,13 @@ local function applyResponsiveLayout(useSavedPos)
         vp = Vector2.new(1280, 720)
     end
 
-    local isTouch = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
-    local winW, winH, scale
-
-    if vp.X < 620 or vp.Y < 480 then
-        -- Small mobile screen (portrait or compact landscape)
-        scale = 1
-        winW = math.clamp(math.floor(vp.X - 18), 290, 390)
-        winH = math.clamp(math.floor(vp.Y - 64), 300, 460)
-    elseif vp.X < 1024 then
-        -- Medium phone landscape / tablet
-        scale = isTouch and math.clamp(math.min(vp.X / 880, vp.Y / 560), 0.78, 1.0) or 0.92
-        winW = 396
-        winH = math.clamp(math.floor(vp.Y / scale - 72), 360, 510)
-    else
-        -- Large tablet / PC
-        scale = math.clamp(math.min(vp.X / 1280, vp.Y / 720), 0.85, 1.08)
-        winW = 420
-        winH = 540
-    end
+    local winW = 408
+    local winH = 500
+    local fitW = (vp.X - 24) / winW
+    local fitH = (vp.Y - 24) / winH
+    local isCompact = (vp.Y < 500 or vp.X < 700)
+    local maxScale = isCompact and 0.88 or 1.05
+    local scale = math.clamp(math.min(fitW, fitH, maxScale), 0.50, 1.05)
 
     uiScale.Scale = scale
     MainFrame.Size = UDim2.fromOffset(winW, winH)
@@ -1167,8 +1157,14 @@ local function applyResponsiveLayout(useSavedPos)
         local px = math.clamp(MainFrame.Position.X.Offset, 6, maxX)
         local py = math.clamp(MainFrame.Position.Y.Offset, 6, maxY)
         if useSavedPos then
-            px = math.max(6, math.floor((uw - winW) * 0.5))
-            py = math.max(24, math.floor((uh - winH) * 0.5))
+            if isCompact then
+                -- Keep clear of right-side touch controls/jump button on phones
+                px = math.max(8, math.min(maxX, math.floor(uw * 0.04)))
+                py = math.max(8, math.floor((uh - winH) * 0.5))
+            else
+                px = math.max(6, math.floor((uw - winW) * 0.5))
+                py = math.max(20, math.floor((uh - winH) * 0.5))
+            end
         end
         MainFrame.Position = UDim2.fromOffset(px, py)
     end
@@ -1202,7 +1198,7 @@ UI.MiniPill = MiniPill
 
 -- Top Header Bar
 local Header = Instance.new("Frame")
-Header.Size = UDim2.new(1, 0, 0, 44)
+Header.Size = UDim2.new(1, 0, 0, 40)
 Header.BackgroundColor3 = C.Surface
 Header.BorderSizePixel = 0
 Header.Parent = MainFrame
@@ -1215,8 +1211,8 @@ HeaderLine.BorderSizePixel = 0
 HeaderLine.Parent = Header
 
 local TitleLbl = Instance.new("TextLabel")
-TitleLbl.Size = UDim2.new(0, 128, 0, 18)
-TitleLbl.Position = UDim2.fromOffset(12, 7)
+TitleLbl.Size = UDim2.new(0, 128, 0, 16)
+TitleLbl.Position = UDim2.fromOffset(12, 6)
 TitleLbl.BackgroundTransparency = 1
 TitleLbl.Font = Enum.Font.GothamBold
 TitleLbl.TextSize = 13
@@ -1286,8 +1282,8 @@ makeDraggable(MiniPill, MiniPill, nil, function() setMinimized(false) end)
 
 -- Tab Bar (Clean underline active indicator)
 local TabBar = Instance.new("Frame")
-TabBar.Size = UDim2.new(1, 0, 0, 36)
-TabBar.Position = UDim2.fromOffset(0, 44)
+TabBar.Size = UDim2.new(1, 0, 0, 32)
+TabBar.Position = UDim2.fromOffset(0, 40)
 TabBar.BackgroundColor3 = C.Surface
 TabBar.BorderSizePixel = 0
 TabBar.Parent = MainFrame
@@ -1304,9 +1300,10 @@ local TabButtons = {}
 local TabUnderlines = {}
 
 local Body = Instance.new("Frame")
-Body.Size = UDim2.new(1, 0, 1, -104)
-Body.Position = UDim2.fromOffset(0, 80)
+Body.Size = UDim2.new(1, 0, 1, -94)
+Body.Position = UDim2.fromOffset(0, 72)
 Body.BackgroundTransparency = 1
+Body.ClipsDescendants = true
 Body.Parent = MainFrame
 
 local function switchTab(tabName)
@@ -1351,6 +1348,7 @@ for i, name in ipairs(TabNames) do
     page.ScrollBarImageColor3 = C.Stroke
     page.CanvasSize = UDim2.fromOffset(0, 0)
     page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    page.ClipsDescendants = true
     page.Visible = false
     page.Parent = Body
 
@@ -1372,8 +1370,8 @@ end
 
 -- Footer Status Bar
 local Footer = Instance.new("Frame")
-Footer.Size = UDim2.new(1, 0, 0, 24)
-Footer.Position = UDim2.new(0, 0, 1, -24)
+Footer.Size = UDim2.new(1, 0, 0, 22)
+Footer.Position = UDim2.new(0, 0, 1, -22)
 Footer.BackgroundColor3 = C.Surface
 Footer.BorderSizePixel = 0
 Footer.Parent = MainFrame
@@ -2254,6 +2252,7 @@ uiRefreshAll = function()
 
     TokensValLbl.Text = "$" .. formatNum(tokens)
     StorageValLbl.Text = maxStor > 0 and (tostring(curStor) .. "/" .. tostring(maxStor)) or tostring(curStor)
+    StorageValLbl.TextColor3 = (maxStor > 0 and curStor >= maxStor and #getActiveAutoDeleteList() == 0) and C.Red or C.Text
     PullsValLbl.Text = tostring(Hub.SessionPulls)
 
     PityText.Text = string.format("%s Pity: %d / %d", PITY_RARITY, pity, PITY_MAX)
@@ -2379,8 +2378,16 @@ spawnTracked(function()
 
         if Config.AutoSummon and not Hub.Summoning then
             local elapsed = os.clock() - (Hub.LastSummonAt or 0)
-            if elapsed >= math.max(1.0, BASE_COOLDOWN + 0.25) then
-                pcall(performSummon, Config.SummonAmount, true)
+            local waitNeeded = math.max(1.0, BASE_COOLDOWN + 0.25)
+            if elapsed >= waitNeeded then
+                local okCall, errCall = pcall(performSummon, Config.SummonAmount, true)
+                if not okCall then
+                    Hub.Summoning = false
+                    if (os.clock() - (Hub.LastErrWarnAt or 0)) >= 15 then
+                        Hub.LastErrWarnAt = os.clock()
+                        addLog("Retry after error: " .. tostring(errCall))
+                    end
+                end
             end
         end
 
