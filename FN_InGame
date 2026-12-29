@@ -357,6 +357,8 @@ local Hub = {
     LastVoteSignature = nil,
     LastVoteLogAt = 0,
     LastVoteAttemptAt = 0,
+    LastModifierVoteEnds = nil,
+    LastModifierVoteChoice = nil,
     SpeedCheckedRound = false,
     AutoPlayAttemptedRound = false,
     Recording = false,
@@ -427,6 +429,8 @@ local END_ACTIONS = { "None", "Play Again", "Return to Lobby" }
 local Config = {
     SyncSettings = true,
     AutoVote = false,
+    AutoXmasVote = false,
+    ChristmasModifier = "Nice",
     MapKey = "1",
     NightNum = 1,
     DiffIdx = 1,
@@ -451,7 +455,7 @@ local function loadInGameConfig()
     if not s then
         return
     end
-    local boolKeys = { "SyncSettings", "AutoVote", "AutoEndEnabled", "AutoPlayMacro", "SkipMissingUnits", "AllowPlacementFallbacks", "AutoLoadByMap", "AntiAFK" }
+    local boolKeys = { "SyncSettings", "AutoVote", "AutoXmasVote", "AutoEndEnabled", "AutoPlayMacro", "SkipMissingUnits", "AllowPlacementFallbacks", "AutoLoadByMap", "AntiAFK" }
     for _, k in ipairs(boolKeys) do
         if s[k] ~= nil then
             Config[k] = (s[k] == true)
@@ -459,6 +463,15 @@ local function loadInGameConfig()
     end
     if type(s.MapKey) == "string" and s.MapKey ~= "" then
         Config.MapKey = s.MapKey
+    end
+    if type(s.ChristmasModifier) == "string" and s.ChristmasModifier ~= "" then
+        if s.ChristmasModifier == "Off" then
+            Config.ChristmasModifier = "Nice"
+            if s.AutoXmasVote == nil then Config.AutoXmasVote = false end
+        else
+            Config.ChristmasModifier = s.ChristmasModifier
+            if s.AutoXmasVote == nil then Config.AutoXmasVote = true end
+        end
     end
     if type(s.NightNum) == "number" then
         Config.NightNum = math.clamp(math.floor(s.NightNum), 1, 7)
@@ -506,6 +519,8 @@ local function publishSharedSettings()
         rev = nextRev,
         by = ACCOUNT_ID,
         AutoVote = Config.AutoVote,
+        AutoXmasVote = Config.AutoXmasVote,
+        ChristmasModifier = Config.ChristmasModifier,
         MapKey = Config.MapKey,
         NightNum = Config.NightNum,
         DiffIdx = Config.DiffIdx,
@@ -544,19 +559,28 @@ local function applySharedSettingsIfNewer(forceApply)
     end
     Hub.LastSharedRev = d.rev
     local changed = false
-    for _, k in ipairs({ "AutoVote", "AutoEndEnabled", "AutoPlayMacro", "SkipMissingUnits", "AllowPlacementFallbacks", "AntiAFK" }) do
+    for _, k in ipairs({ "AutoVote", "AutoXmasVote", "AutoEndEnabled", "AutoPlayMacro", "SkipMissingUnits", "AllowPlacementFallbacks", "AntiAFK" }) do
         if type(d[k]) == "boolean" and Config[k] ~= d[k] then
             Config[k] = d[k]
             changed = true
             if k == "AutoVote" and d[k] then
                 Hub.VotedRound = false
                 Hub.LastVoteSignature = nil
+            elseif k == "AutoXmasVote" and d[k] then
+                Hub.LastModifierVoteEnds = nil
+                Hub.LastModifierVoteChoice = nil
             elseif k == "AutoPlayMacro" and d[k] then
                 Hub.AutoPlayAttemptedRound = false
             elseif k == "AutoEndEnabled" then
                 Hub.MatchEndActed = false
             end
         end
+    end
+    if type(d.ChristmasModifier) == "string" and d.ChristmasModifier ~= "" and d.ChristmasModifier ~= "Off" and Config.ChristmasModifier ~= d.ChristmasModifier then
+        Config.ChristmasModifier = d.ChristmasModifier
+        Hub.LastModifierVoteEnds = nil
+        Hub.LastModifierVoteChoice = nil
+        changed = true
     end
     if type(d.MapKey) == "string" and d.MapKey ~= "" and Config.MapKey ~= d.MapKey then
         Config.MapKey = d.MapKey
@@ -634,6 +658,8 @@ local function applySharedSettingsIfNewer(forceApply)
         local c = Hub.UIControls
         local lCfg = readLoaderSettings()
         if c.AutoVote then c.AutoVote.SetState(Config.AutoVote) end
+        if c.AutoXmasVote then c.AutoXmasVote.SetState(Config.AutoXmasVote) end
+        if c.ChristmasModifier then c.ChristmasModifier.SetValue(Config.ChristmasModifier) end
         if c.MapKey then c.MapKey.SetValue(Config.MapKey) end
         if c.NightNum then c.NightNum.SetValue(Config.NightNum) end
         if c.DiffIdx then c.DiffIdx.SetValue(Config.DiffIdx) end
@@ -671,8 +697,8 @@ local function safeRequire(inst)
     return nil
 end
 
-local TowersModule, EnchantsModule, GameModule, FormatterModule, TowerHeightModule, MiscModule, GameSpeedModule
-local VoteRemote, SpeedRemote, CompletedRemote, PlayAgainRemote, LeaveRemote
+local TowersModule, EnchantsModule, GameModule, ChristmasEndlessModule, FormatterModule, TowerHeightModule, MiscModule, GameSpeedModule
+local VoteRemote, ModifierVoteRemote, SpeedRemote, CompletedRemote, PlayAgainRemote, LeaveRemote
 local SummonTowerRemote, UpgradeRemote, TargetRemote, SellRemote, MaxPlacementRemote
 
 local function resolveGameDeps(maxWaitSec)
@@ -689,6 +715,12 @@ local function resolveGameDeps(maxWaitSec)
         end
         if not GameModule and ConfigsFolder then
             GameModule = safeRequire(ConfigsFolder:FindFirstChild("Game"))
+        end
+        if not ChristmasEndlessModule and ConfigsFolder then
+            local gameFolder = ConfigsFolder:FindFirstChild("Game")
+            if gameFolder then
+                ChristmasEndlessModule = safeRequire(gameFolder:FindFirstChild("ChristmasEndless"))
+            end
         end
         if not MiscModule and ConfigsFolder then
             MiscModule = safeRequire(ConfigsFolder:FindFirstChild("Misc"))
@@ -713,6 +745,7 @@ local function resolveGameDeps(maxWaitSec)
 
             if MainRemotes then
                 VoteRemote = VoteRemote or MainRemotes:FindFirstChild("Vote")
+                ModifierVoteRemote = ModifierVoteRemote or MainRemotes:FindFirstChild("ModifierVote")
                 SpeedRemote = SpeedRemote or MainRemotes:FindFirstChild("Speed")
                 CompletedRemote = CompletedRemote or MainRemotes:FindFirstChild("Completed")
                 local PlayAgainObj = MainRemotes:FindFirstChild("PlayAgain")
@@ -2169,6 +2202,61 @@ local function castVoteNow(fromLoop)
     return false, tostring(err)
 end
 
+-- Dynamic Christmas Endless Modifier Vote (Naughty / Nice via Remotes.Main.ModifierVote)
+local function getChristmasModifierOptions()
+    local dynamicKeys = {}
+    if type(ChristmasEndlessModule) == "table" and type(ChristmasEndlessModule.Modifiers) == "table" then
+        for k in pairs(ChristmasEndlessModule.Modifiers) do
+            if type(k) == "string" and k ~= "" then
+                table.insert(dynamicKeys, k)
+            end
+        end
+    end
+    table.sort(dynamicKeys)
+    if #dynamicKeys == 0 then
+        dynamicKeys = { "Naughty", "Nice" }
+    end
+    return dynamicKeys
+end
+
+local function isModifierVoteOpen()
+    local vf = getValuesFolder()
+    local endsAt = vf and vf:GetAttribute("ModifierVoteEnds")
+    if endsAt ~= nil then
+        return true, endsAt
+    end
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local nn = pg and pg:FindFirstChild("NaughtyNice")
+    local win = nn and nn:FindFirstChild("Window")
+    if win and win:IsA("GuiObject") and win.Visible then
+        return true, "gui"
+    end
+    return false, nil
+end
+
+local function castModifierVote(choice, fromLoop)
+    choice = choice or Config.ChristmasModifier
+    if type(choice) ~= "string" or choice == "" or choice == "Off" then
+        return false, "Disabled"
+    end
+    resolveGameDeps(0)
+    if not ModifierVoteRemote then
+        return false, "ModifierVote remote missing"
+    end
+    local isOpen, endsAt = isModifierVoteOpen()
+    if fromLoop and not isOpen then
+        return false, "Prompt not open"
+    end
+    local ok, err = pcall(ModifierVoteRemote.FireServer, ModifierVoteRemote, choice)
+    if ok then
+        Hub.LastModifierVoteEnds = endsAt or "manual"
+        Hub.LastModifierVoteChoice = choice
+        addLog("Voted Christmas Modifier: " .. choice)
+        return true
+    end
+    return false, tostring(err)
+end
+
 local function fireEndButton(btn)
     if not btn then
         return false
@@ -3544,22 +3632,40 @@ end, function(item)
     end
 end)
 
-local VoteNowBtn = Instance.new("TextButton")
-VoteNowBtn.Size = UDim2.new(1, 0, 0, 28)
-VoteNowBtn.BackgroundColor3 = Color3.fromRGB(36, 56, 92)
-VoteNowBtn.Font = Enum.Font.GothamSemibold
-VoteNowBtn.TextSize = 12
-VoteNowBtn.TextColor3 = Color3.new(1, 1, 1)
-VoteNowBtn.Text = "Vote Now"
-VoteNowBtn.Parent = VoteCard
-addCorner(VoteNowBtn, 6)
-addStroke(VoteNowBtn, C.Accent, 1)
-trackConn(VoteNowBtn.MouseButton1Click:Connect(function()
-    local ok, err = castVoteNow(false)
-    if not ok then
-        addLog("Vote error: " .. tostring(err))
+local MOD_OPTIONS = getChristmasModifierOptions()
+if not table.find(MOD_OPTIONS, Config.ChristmasModifier) then
+    Config.ChristmasModifier = MOD_OPTIONS[1]
+end
+
+Hub.UIControls.AutoXmasVote = addCheckRow(VoteCard, "Auto Xmas Vote", Config.AutoXmasVote, function(state)
+    Config.AutoXmasVote = state
+    saveInGameConfig()
+    if state then
+        Hub.LastModifierVoteEnds = nil
+        Hub.LastModifierVoteChoice = nil
+        if isModifierVoteOpen() then
+            spawnTracked(function()
+                castModifierVote(Config.ChristmasModifier, false)
+            end)
+        end
     end
-end))
+end, C.Green)
+
+Hub.UIControls.ChristmasModifier = addCycleRow(VoteCard, "Xmas Modifier", MOD_OPTIONS, function(v)
+    return v
+end, function(v)
+    return v == Config.ChristmasModifier
+end, function(v)
+    Config.ChristmasModifier = v
+    Hub.LastModifierVoteEnds = nil
+    Hub.LastModifierVoteChoice = nil
+    saveInGameConfig()
+    if Config.AutoXmasVote and isModifierVoteOpen() then
+        spawnTracked(function()
+            castModifierVote(v, false)
+        end)
+    end
+end)
 
 local SpeedCard = createCard(MatchPage, "Speed")
 Hub.UIControls.TargetSpeed = addCycleRow(SpeedCard, "Speed", SPEED_OPTIONS, function(v)
@@ -4155,6 +4261,8 @@ spawnTracked(function()
                 Hub.VotedRound = false
                 Hub.LastVoteSignature = nil
                 Hub.LastVoteAttemptAt = 0
+                Hub.LastModifierVoteEnds = nil
+                Hub.LastModifierVoteChoice = nil
                 Hub.SpeedCheckedRound = false
                 Hub.AutoPlayAttemptedRound = false
                 addLog("Round reset detected — ready for next match.")
@@ -4181,6 +4289,8 @@ spawnTracked(function()
                 Hub.VotedRound = false
                 Hub.LastVoteSignature = nil
                 Hub.LastVoteAttemptAt = 0
+                Hub.LastModifierVoteEnds = nil
+                Hub.LastModifierVoteChoice = nil
                 Hub.SpeedCheckedRound = false
                 Hub.AutoPlayAttemptedRound = false
                 addLog("Round reset detected — ready for next match.")
@@ -4204,6 +4314,14 @@ spawnTracked(function()
                 if (nowClk - math.max(lastVoteAttempt, Hub.LastVoteAttemptAt or 0)) >= 1.25 then
                     lastVoteAttempt = nowClk
                     castVoteNow(true)
+                end
+            end
+
+            -- Auto-Vote Christmas Modifier (Naughty / Nice) when prompt opens
+            if Config.AutoXmasVote and Config.ChristmasModifier ~= "Off" and ModifierVoteRemote then
+                local mOpen, mEnds = isModifierVoteOpen()
+                if mOpen and (Hub.LastModifierVoteEnds ~= mEnds or Hub.LastModifierVoteChoice ~= Config.ChristmasModifier) then
+                    castModifierVote(Config.ChristmasModifier, true)
                 end
             end
 
