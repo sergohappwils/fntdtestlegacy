@@ -491,7 +491,7 @@ local function loadInGameConfig()
         Config.AfterMatch = s.AutoPlayAgain and "Play Again" or "None"
     end
     if type(s.EndDelaySec) == "number" then
-        Config.EndDelaySec = math.clamp(s.EndDelaySec, 0.5, 10.0)
+        Config.EndDelaySec = math.clamp(s.EndDelaySec, 0.0, 10.0)
     end
     if type(s.TimingMode) == "string" and table.find(TIMING_MODES, s.TimingMode) then
         Config.TimingMode = s.TimingMode
@@ -618,7 +618,7 @@ local function applySharedSettingsIfNewer(forceApply)
         changed = true
     end
     if type(d.EndDelaySec) == "number" then
-        local ev = math.clamp(d.EndDelaySec, 0.5, 10.0)
+        local ev = math.clamp(d.EndDelaySec, 0.0, 10.0)
         if Config.EndDelaySec ~= ev then
             Config.EndDelaySec = ev
             changed = true
@@ -2286,11 +2286,13 @@ local function triggerMatchEndAction(immediate)
 
     spawnTracked(function()
         local activeEndAction = (Config.AutoEndEnabled and Config.AfterMatch ~= "None" and Config.AfterMatch ~= "Off")
-        local delaySec = immediate and 0.1 or Config.EndDelaySec
-        if activeEndAction and not immediate then
+        local delaySec = immediate and 0 or (tonumber(Config.EndDelaySec) or 0)
+        if activeEndAction and not immediate and delaySec > 0 then
             addLog(string.format("Match finished. Running '%s' in %.1fs...", Config.AfterMatch, delaySec))
         end
-        task.wait(delaySec)
+        if delaySec > 0 then
+            task.wait(delaySec)
+        end
 
         if isAlive() and Hub.MatchEnded and Config.AutoEndEnabled and Config.AfterMatch ~= "None" and Config.AfterMatch ~= "Off" then
             armTeleportReloadIfEnabled(true)
@@ -3779,7 +3781,7 @@ do
     }
 end
 
-Hub.UIControls.EndDelaySec = addStepperRow(EndCard, "Delay", 0.5, 10.0, 0.5, Config.EndDelaySec, function(v)
+Hub.UIControls.EndDelaySec = addStepperRow(EndCard, "Delay", 0.0, 10.0, 0.5, Config.EndDelaySec, function(v)
     return string.format("%.1fs", v)
 end, function(v)
     Config.EndDelaySec = v
