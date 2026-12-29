@@ -440,6 +440,7 @@ local Config = {
     EndDelaySec = 1.5,
     TimingMode = "Cash Only (Fast)",
     AutoPlayMacro = false,
+    AppendOnRecord = false,
     UnitMatchMode = "Name -> Slot Fallback",
     SkipMissingUnits = false,
     AllowPlacementFallbacks = false,
@@ -455,7 +456,7 @@ local function loadInGameConfig()
     if not s then
         return
     end
-    local boolKeys = { "SyncSettings", "AutoVote", "AutoXmasVote", "AutoEndEnabled", "AutoPlayMacro", "SkipMissingUnits", "AllowPlacementFallbacks", "AutoLoadByMap", "AntiAFK" }
+    local boolKeys = { "SyncSettings", "AutoVote", "AutoXmasVote", "AutoEndEnabled", "AutoPlayMacro", "AppendOnRecord", "SkipMissingUnits", "AllowPlacementFallbacks", "AutoLoadByMap", "AntiAFK" }
     for _, k in ipairs(boolKeys) do
         if s[k] ~= nil then
             Config[k] = (s[k] == true)
@@ -3280,11 +3281,20 @@ trackConn(RecBtn.MouseButton1Click:Connect(function()
     end
     Hub.Recording = not Hub.Recording
     if Hub.Recording then
-        if #Hub.MacroSteps == 0 then
+        if not Config.AppendOnRecord then
+            table.clear(Hub.MacroSteps)
+            Hub.NextUnitId = 1
+            table.clear(Hub.ModelToUnitId)
+            table.clear(Hub.UnitIdToModel)
             snapshotExistingTowersForRecording()
-            addLog("Recording started (" .. tostring(#Hub.MacroSteps) .. " base steps).")
+            addLog("Recording started fresh (" .. tostring(#Hub.MacroSteps) .. " base steps).")
         else
-            addLog("Recording appended (" .. tostring(#Hub.MacroSteps) .. " base steps).")
+            if #Hub.MacroSteps == 0 then
+                snapshotExistingTowersForRecording()
+                addLog("Recording started (" .. tostring(#Hub.MacroSteps) .. " base steps).")
+            else
+                addLog("Recording appended (" .. tostring(#Hub.MacroSteps) .. " base steps).")
+            end
         end
     else
         addLog("Recording stopped (" .. tostring(#Hub.MacroSteps) .. " steps recorded).")
@@ -3348,6 +3358,12 @@ Hub.UIControls.AllowPlacementFallbacks = addCheckRow(MacroOptsCard, "Nearby Fall
     saveInGameConfig()
     addLog("Fallback -> " .. (state and "On" or "Off"))
 end, C.Amber)
+
+Hub.UIControls.AppendOnRecord = addCheckRow(MacroOptsCard, "Append on Record", Config.AppendOnRecord, function(state)
+    Config.AppendOnRecord = state
+    saveInGameConfig()
+    addLog("Append on Record -> " .. (state and "On" or "Off"))
+end, C.Sub)
 
 local UnitActionsCard = createCard(MacroPage, "Units")
 local QuickUnitRow = Instance.new("Frame")
