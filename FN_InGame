@@ -8,7 +8,7 @@
       - Game Features (verified from Game_101431280897474 + live PID 9732):
           * Auto Vote (GameSelection / Configs.Game dynamic maps, Nights, Difficulties, Endless)
           * Auto GameSpeed Toggle (1x / 1.5x via Shared.GameSpeed + Remotes.Main.Speed)
-          * Auto Match End (Play Again / Return to Lobby / Server Hop / Off + Endless fallback)
+          * Auto Match End (Play Again / Return to Lobby / Server Hop / Off)
           * Macro Recorder & Player (Place / Upgrade / Target Priority / Sell + 4 Timing Modes)
           * Exact Map-Relative Placement anchored to workspace.Map.Spawn + TowerHeight.RootAboveFloor
           * Optional Nearby / Fallback Placement using Placement.lcl Misc.HitboxSize overlap check (default OFF)
@@ -2300,22 +2300,11 @@ local function triggerMatchEndAction(immediate)
             local endless = isEndlessMatch()
 
             if Config.AfterMatch == "Play Again" then
-                if endless then
-                    addLog("Endless mode uses Lobby leave for restart.")
-                    if paFrame then
-                        fireEndButton(paFrame:FindFirstChild("No"))
-                    end
-                    if LeaveRemote then
-                        pcall(LeaveRemote.FireServer, LeaveRemote)
-                    elseif PlayAgainRemote then
-                        pcall(PlayAgainRemote.FireServer, PlayAgainRemote, false)
-                    end
-                else
-                    local firedBtn = paFrame and paFrame:FindFirstChild("Yes") and fireEndButton(paFrame.Yes)
-                    if PlayAgainRemote and not firedBtn then
-                        pcall(PlayAgainRemote.FireServer, PlayAgainRemote, true)
-                    end
+                local firedBtn = paFrame and paFrame:FindFirstChild("Yes") and fireEndButton(paFrame.Yes)
+                if PlayAgainRemote and not firedBtn then
+                    pcall(PlayAgainRemote.FireServer, PlayAgainRemote, true)
                 end
+                addLog("Clicked Play Again" .. (endless and " (Endless)." or "."))
             elseif Config.AfterMatch == "Return to Lobby" then
                 if paFrame then
                     fireEndButton(paFrame:FindFirstChild("No"))
