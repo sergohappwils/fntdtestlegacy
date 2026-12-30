@@ -312,8 +312,8 @@ local function safeRequire(inst)
     return ok and mod or nil
 end
 
-local SummonConfig, TowersConfig, MiscConfig, OddsModule, ClientState, TowersModule
-local HatchRemote, GetCurrentSummonRemote, UpdateSummonRemote, AutoDeleteRemote, GetDataRemote, UpdateDataRemote
+local SummonConfig, ChristmasConfig, TowersConfig, MiscConfig, OddsModule, ClientState, TowersModule
+local HatchRemote, ChristmasSummonRemote, GetCurrentSummonRemote, UpdateSummonRemote, AutoDeleteRemote, GetDataRemote, UpdateDataRemote
 
 local function resolveLobbyDeps(maxWaitSec)
     local deadline = os.clock() + (tonumber(maxWaitSec) or 0)
@@ -327,6 +327,9 @@ local function resolveLobbyDeps(maxWaitSec)
 
         if not SummonConfig and SharedConfig then
             SummonConfig = safeRequire(SharedConfig:FindFirstChild("Summon"))
+        end
+        if not ChristmasConfig and SharedConfig then
+            ChristmasConfig = safeRequire(SharedConfig:FindFirstChild("Christmas"))
         end
         if not OddsModule and SharedUtil then
             OddsModule = safeRequire(SharedUtil:FindFirstChild("Odds"))
@@ -346,12 +349,16 @@ local function resolveLobbyDeps(maxWaitSec)
 
         if Remotes then
             local Summons = Remotes:FindFirstChild("Summons")
+            local ChristmasRemotes = Remotes:FindFirstChild("Christmas")
             local Misc = Remotes:FindFirstChild("Misc")
             local PData = Remotes:FindFirstChild("PlayerData")
             if Summons then
                 HatchRemote = HatchRemote or Summons:FindFirstChild("Hatch")
                 GetCurrentSummonRemote = GetCurrentSummonRemote or Summons:FindFirstChild("GetCurrentSummon")
                 UpdateSummonRemote = UpdateSummonRemote or Summons:FindFirstChild("UpdateSummon")
+            end
+            if ChristmasRemotes then
+                ChristmasSummonRemote = ChristmasSummonRemote or ChristmasRemotes:FindFirstChild("Summon")
             end
             if Misc then
                 AutoDeleteRemote = AutoDeleteRemote or Misc:FindFirstChild("AutoDelete")
@@ -362,7 +369,7 @@ local function resolveLobbyDeps(maxWaitSec)
             end
         end
 
-        if (HatchRemote and SummonConfig and ClientState) or os.clock() >= deadline then
+        if (HatchRemote and SummonConfig and ClientState and ChristmasConfig and ChristmasSummonRemote) or os.clock() >= deadline then
             break
         end
         task.wait(0.15)
@@ -379,6 +386,53 @@ local PITY_KEY = "Normal"
 local PITY_MAX = 500
 local PITY_RARITY = "Secret"
 local RARITY_LIST = {}
+-- Dynamic Christmas Summon Metadata from Shared.Config.Christmas
+local XMAS_COSTS = {}
+local XMAS_AMOUNTS = {}
+local XMAS_CURRENCY = "Cookies"
+local XMAS_COOLDOWN = 1.2
+local XMAS_UNITS = {}
+
+if type(ChristmasConfig) == "table" then
+    if type(ChristmasConfig.Currency) == "string" and ChristmasConfig.Currency ~= "" then
+        XMAS_CURRENCY = ChristmasConfig.Currency
+    end
+    local xs = ChristmasConfig.Summon
+    if type(xs) == "table" then
+        if type(xs.Costs) == "table" then
+            for k, v in pairs(xs.Costs) do
+                local n = tonumber(k)
+                local c = tonumber(v)
+                if n and c then
+                    XMAS_COSTS[n] = c
+                    table.insert(XMAS_AMOUNTS, n)
+                end
+            end
+            table.sort(XMAS_AMOUNTS)
+        end
+        if tonumber(xs.AutoSeconds) then
+            XMAS_COOLDOWN = math.max(0.6, tonumber(xs.AutoSeconds))
+        elseif tonumber(xs.CooldownSeconds) then
+            XMAS_COOLDOWN = math.max(0.6, tonumber(xs.CooldownSeconds) + 0.25)
+        end
+        if type(xs.Units) == "table" then
+            for _, u in ipairs(xs.Units) do
+                if type(u) == "table" and type(u.Unit) == "string" then
+                    table.insert(XMAS_UNITS, {
+                        Unit = u.Unit,
+                        Chance = tonumber(u.Chance) or 0,
+                        Lucky = (u.Lucky == true),
+                    })
+                end
+            end
+        end
+    end
+end
+if #XMAS_AMOUNTS == 0 then
+    XMAS_AMOUNTS = { 1, 10 }
+    XMAS_COSTS = { [1] = 100, [10] = 900 }
+end
+
 local SELL_VALUES = (MiscConfig and type(MiscConfig.SellValues) == "table") and MiscConfig.SellValues or {}
 
 if type(SummonConfig) == "table" then
@@ -443,6 +497,12 @@ local Hub = {
     LastSummonAt = 0,
     SessionPulls = 0,
     SessionSpent = 0,
+    XmasSummoning = false,
+    LastXmasSummonAt = 0,
+    XmasSessionPulls = 0,
+    XmasSessionSpent = 0,
+    XmasLuck = 1,
+    XmasChances = {},
     SessionCounts = {},
     CurrentBanner = {},
     BannerLuck = 1,
@@ -483,6 +543,9 @@ local Config = {
     AutoSummon = false,
     SummonAmount = SUMMON_AMOUNTS[#SUMMON_AMOUNTS] or 10,
     FallbackSingle = false,
+    XmasAutoSummon = false,
+    XmasSummonAmount = XMAS_AMOUNTS[#XMAS_AMOUNTS] or 10,
+    XmasFallbackSingle = false,
     MinTokensReserve = 0,
     CooldownSec = math.max(1.0, BASE_COOLDOWN + 0.25),
     AntiAFK = true,
@@ -495,13 +558,16 @@ local function loadLobbyConfig()
     if not s then
         return
     end
-    for _, k in ipairs({ "SyncSettings", "AutoSummon", "FallbackSingle", "AntiAFK" }) do
+    for _, k in ipairs({ "SyncSettings", "AutoSummon", "FallbackSingle", "XmasAutoSummon", "XmasFallbackSingle", "AntiAFK" }) do
         if type(s[k]) == "boolean" then
             Config[k] = s[k]
         end
     end
     if type(s.SummonAmount) == "number" and SUMMON_COSTS[s.SummonAmount] then
         Config.SummonAmount = s.SummonAmount
+    end
+    if type(s.XmasSummonAmount) == "number" and XMAS_COSTS[s.XmasSummonAmount] then
+        Config.XmasSummonAmount = s.XmasSummonAmount
     end
     if type(s.MinTokensReserve) == "number" then
         Config.MinTokensReserve = math.max(0, math.floor(s.MinTokensReserve))
@@ -529,6 +595,9 @@ local function publishSharedLobbySettings()
         AutoSummon = Config.AutoSummon,
         SummonAmount = Config.SummonAmount,
         FallbackSingle = Config.FallbackSingle,
+        XmasAutoSummon = Config.XmasAutoSummon,
+        XmasSummonAmount = Config.XmasSummonAmount,
+        XmasFallbackSingle = Config.XmasFallbackSingle,
         MinTokensReserve = Config.MinTokensReserve,
         CooldownSec = Config.CooldownSec,
         AntiAFK = Config.AntiAFK,
@@ -557,7 +626,7 @@ local function applySharedLobbySettings(forceApply)
     end
     Hub.LastSharedRev = d.rev
     local changed = false
-    for _, k in ipairs({ "AutoSummon", "FallbackSingle", "AntiAFK" }) do
+    for _, k in ipairs({ "AutoSummon", "FallbackSingle", "XmasAutoSummon", "XmasFallbackSingle", "AntiAFK" }) do
         if type(d[k]) == "boolean" and Config[k] ~= d[k] then
             Config[k] = d[k]
             changed = true
@@ -565,6 +634,10 @@ local function applySharedLobbySettings(forceApply)
     end
     if type(d.SummonAmount) == "number" and SUMMON_COSTS[d.SummonAmount] and Config.SummonAmount ~= d.SummonAmount then
         Config.SummonAmount = d.SummonAmount
+        changed = true
+    end
+    if type(d.XmasSummonAmount) == "number" and XMAS_COSTS[d.XmasSummonAmount] and Config.XmasSummonAmount ~= d.XmasSummonAmount then
+        Config.XmasSummonAmount = d.XmasSummonAmount
         changed = true
     end
     if type(d.MinTokensReserve) == "number" then
@@ -610,6 +683,9 @@ local function applySharedLobbySettings(forceApply)
         if c.AutoSummon then c.AutoSummon.SetState(Config.AutoSummon) end
         if c.SummonAmount then c.SummonAmount.SetValue(Config.SummonAmount) end
         if c.FallbackSingle then c.FallbackSingle.SetState(Config.FallbackSingle) end
+        if c.XmasAutoSummon then c.XmasAutoSummon.SetState(Config.XmasAutoSummon) end
+        if c.XmasSummonAmount then c.XmasSummonAmount.SetValue(Config.XmasSummonAmount) end
+        if c.XmasFallbackSingle then c.XmasFallbackSingle.SetState(Config.XmasFallbackSingle) end
         if c.MinTokensReserve then c.MinTokensReserve.SetValue(Config.MinTokensReserve) end
         if c.CooldownSec then c.CooldownSec.SetValue(Config.CooldownSec) end
         if c.AntiAFK then c.AntiAFK.SetState(Config.AntiAFK) end
@@ -652,6 +728,38 @@ local function getTokens(data)
         return math.floor(tonumber(data.Tokens))
     end
     return 0
+end
+
+local function getCookies(data)
+    data = data or getPlayerData()
+    if data and tonumber(data[XMAS_CURRENCY]) then
+        return math.floor(tonumber(data[XMAS_CURRENCY]))
+    end
+    return 0
+end
+
+local function refreshXmasLuckCache(data)
+    data = data or getPlayerData()
+    local luck = 1
+    if ChristmasConfig and type(ChristmasConfig.PotionLuck) == "function" then
+        local okL, mult = pcall(ChristmasConfig.PotionLuck, data, math.floor(workspace:GetServerTimeNow()))
+        if okL and tonumber(mult) then
+            luck = math.max(1, tonumber(mult))
+        end
+    end
+    Hub.XmasLuck = luck
+    local map = {}
+    if ChristmasConfig and type(ChristmasConfig.SummonChances) == "function" then
+        local okC, list = pcall(ChristmasConfig.SummonChances, luck)
+        if okC and type(list) == "table" then
+            for _, row in ipairs(list) do
+                if type(row) == "table" and type(row.Unit) == "string" then
+                    map[row.Unit] = tonumber(row.Chance) or 0
+                end
+            end
+        end
+    end
+    Hub.XmasChances = map
 end
 
 local function getPity(data)
@@ -900,6 +1008,110 @@ local function performSummon(requestedAmount, fromAuto)
         Hub.LastNotice = failMsg
         if not fromAuto or (nowClk - (Hub.LastEmptyWarnAt or 0)) >= 15 then
             Hub.LastEmptyWarnAt = nowClk
+            addLog(failMsg)
+        end
+        Hub.UIDirty = true
+        return false, failMsg
+    end
+end
+
+local function performChristmasSummon(requestedAmount, fromAuto)
+    if Hub.XmasSummoning then
+        return false, "Busy"
+    end
+    resolveLobbyDeps(0)
+    if not ChristmasSummonRemote or not ChristmasSummonRemote:IsA("RemoteFunction") then
+        return false, "Christmas Summon remote missing"
+    end
+
+    local data = getPlayerData()
+    local cookies = getCookies(data)
+    local curStor, maxStor = getStorageInfo(data)
+
+    local amt = tonumber(requestedAmount) or Config.XmasSummonAmount
+    local cost = XMAS_COSTS[amt]
+    if not cost then
+        amt = XMAS_AMOUNTS[1] or 1
+        cost = XMAS_COSTS[amt] or 100
+    end
+
+    if cookies < cost and fromAuto and Config.XmasFallbackSingle and amt > 1 and XMAS_COSTS[1] and cookies >= XMAS_COSTS[1] then
+        amt = 1
+        cost = XMAS_COSTS[1]
+    end
+
+    local nowClk = os.clock()
+    if cookies < cost then
+        local needMsg = string.format("Low Cookies (%s / %s) — waiting while ON", formatNum(cookies), formatNum(cost))
+        Hub.LastNotice = needMsg
+        if not fromAuto or (nowClk - (Hub.LastXmasLowWarnAt or 0)) >= 25 then
+            Hub.LastXmasLowWarnAt = nowClk
+            addLog(needMsg)
+        end
+        if fromAuto then
+            Hub.LastXmasSummonAt = nowClk + 1.5
+            Hub.UIDirty = true
+            return false, needMsg
+        end
+    end
+
+    if maxStor > 0 and curStor >= maxStor and #getActiveAutoDeleteList() == 0 then
+        local fullMsg = string.format("Storage %d/%d (Auto-Sell off) — retrying while ON", curStor, maxStor)
+        Hub.LastNotice = fullMsg
+        if not fromAuto or (nowClk - (Hub.LastXmasStorageWarnAt or 0)) >= 25 then
+            Hub.LastXmasStorageWarnAt = nowClk
+            addLog(fullMsg)
+        end
+    end
+
+    Hub.XmasSummoning = true
+    Hub.LastXmasSummonAt = nowClk
+    Hub.UIDirty = true
+
+    local ok, result = pcall(ChristmasSummonRemote.InvokeServer, ChristmasSummonRemote, amt)
+    Hub.XmasSummoning = false
+
+    if not ok then
+        local errTxt = "Xmas summon error (retrying): " .. tostring(result)
+        Hub.LastNotice = errTxt
+        if not fromAuto or (nowClk - (Hub.LastXmasErrWarnAt or 0)) >= 15 then
+            Hub.LastXmasErrWarnAt = nowClk
+            addLog(errTxt)
+        end
+        Hub.UIDirty = true
+        return false, errTxt
+    end
+
+    if type(result) == "table" and #result > 0 then
+        Hub.XmasSessionPulls = Hub.XmasSessionPulls + #result
+        Hub.XmasSessionSpent = Hub.XmasSessionSpent + cost
+        local rarityTally = {}
+        local rareFinds = {}
+        for _, unitName in ipairs(result) do
+            local rName = getUnitRarity(unitName)
+            rarityTally[rName] = (rarityTally[rName] or 0) + 1
+            if rName == "Mythic" or rName == "Secret" or rName == "Nightmare" then
+                table.insert(rareFinds, unitName .. " [" .. rName .. "]")
+            end
+        end
+        local summaryParts = {}
+        for rName, cnt in pairs(rarityTally) do
+            table.insert(summaryParts, tostring(cnt) .. "x " .. rName)
+        end
+        table.sort(summaryParts)
+        local msg = string.format("Xmas %dx (-%s Cookies): %s", #result, formatNum(cost), table.concat(summaryParts, ", "))
+        if #rareFinds > 0 then
+            msg = msg .. "  ★ " .. table.concat(rareFinds, ", ")
+        end
+        Hub.LastNotice = msg
+        addLog(msg)
+        Hub.UIDirty = true
+        return true, msg
+    else
+        local failMsg = "Xmas empty pull (low Cookies, full storage, or cooldown) — retrying"
+        Hub.LastNotice = failMsg
+        if not fromAuto or (nowClk - (Hub.LastXmasEmptyWarnAt or 0)) >= 15 then
+            Hub.LastXmasEmptyWarnAt = nowClk
             addLog(failMsg)
         end
         Hub.UIDirty = true
@@ -1295,7 +1507,7 @@ TabLine.BackgroundColor3 = C.Stroke
 TabLine.BorderSizePixel = 0
 TabLine.Parent = TabBar
 
-local TabNames = { "Summon", "Auto-Sell", "Configs" }
+local TabNames = { "Summon", "Christmas", "Auto-Sell", "Configs" }
 local TabButtons = {}
 local TabUnderlines = {}
 
@@ -1973,7 +2185,226 @@ uiRefreshBanner = function()
     end
 end
 
--- ==================== TAB 2: AUTO-SELL (AUTO-DELETE) ====================
+-- ==================== TAB 2: CHRISTMAS BANNER ====================
+local XmasPage = UI.Pages.Christmas
+
+local XmasStatsRow = Instance.new("Frame")
+XmasStatsRow.Size = UDim2.new(1, 0, 0, 52)
+XmasStatsRow.BackgroundTransparency = 1
+XmasStatsRow.Parent = XmasPage
+
+local XmasStatsLay = Instance.new("UIListLayout")
+XmasStatsLay.FillDirection = Enum.FillDirection.Horizontal
+XmasStatsLay.Padding = UDim.new(0, 7)
+XmasStatsLay.Parent = XmasStatsRow
+
+local function makeXmasStatTile(title, accent)
+    local tile = Instance.new("Frame")
+    tile.Size = UDim2.new(1 / 3, -5, 1, 0)
+    tile.BackgroundColor3 = C.Card
+    tile.BorderSizePixel = 0
+    tile.Parent = XmasStatsRow
+    addCorner(tile, 8)
+    addStroke(tile, C.Stroke, 1)
+
+    local tLbl = Instance.new("TextLabel")
+    tLbl.Size = UDim2.new(1, -12, 0, 14)
+    tLbl.Position = UDim2.fromOffset(8, 8)
+    tLbl.BackgroundTransparency = 1
+    tLbl.Font = Enum.Font.GothamBold
+    tLbl.TextSize = 9
+    tLbl.TextColor3 = C.Muted
+    tLbl.TextXAlignment = Enum.TextXAlignment.Left
+    tLbl.Text = title:upper()
+    tLbl.Parent = tile
+
+    local vLbl = Instance.new("TextLabel")
+    vLbl.Size = UDim2.new(1, -12, 0, 22)
+    vLbl.Position = UDim2.fromOffset(8, 23)
+    vLbl.BackgroundTransparency = 1
+    vLbl.Font = Enum.Font.GothamBold
+    vLbl.TextSize = 15
+    vLbl.TextColor3 = accent or C.Text
+    vLbl.TextXAlignment = Enum.TextXAlignment.Left
+    vLbl.Text = "0"
+    vLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    vLbl.Parent = tile
+    return vLbl
+end
+
+local XmasCookiesValLbl = makeXmasStatTile("Cookies", C.Amber)
+local XmasStorageValLbl = makeXmasStatTile("Storage", C.Text)
+local XmasPullsValLbl = makeXmasStatTile("Xmas Pulls", C.Green)
+
+local XmasCtrlCard = createCard(XmasPage, "Christmas Auto Summon")
+
+Hub.UIControls.XmasAutoSummon = addCheckRow(XmasCtrlCard, "Auto Xmas Summon", Config.XmasAutoSummon, function(state)
+    Config.XmasAutoSummon = state
+    saveLobbyConfig()
+    addLog("Auto Xmas Summon -> " .. (state and "ON" or "OFF"))
+    uiRefreshAll()
+end, C.Green)
+
+local XmasAmtRow = Instance.new("Frame")
+XmasAmtRow.Size = UDim2.new(1, 0, 0, 34)
+XmasAmtRow.BackgroundTransparency = 1
+XmasAmtRow.Parent = XmasCtrlCard
+
+local XmasAmtLay = Instance.new("UIListLayout")
+XmasAmtLay.FillDirection = Enum.FillDirection.Horizontal
+XmasAmtLay.Padding = UDim.new(0, 6)
+XmasAmtLay.Parent = XmasAmtRow
+
+local XmasAmtButtons = {}
+local XmasAmtStrokes = {}
+
+local function paintXmasAmtButtons()
+    for _, n in ipairs(XMAS_AMOUNTS) do
+        local selected = (Config.XmasSummonAmount == n)
+        XmasAmtButtons[n].BackgroundColor3 = selected and Color3.fromRGB(30, 56, 98) or C.Row
+        XmasAmtButtons[n].TextColor3 = selected and C.Text or C.Sub
+        XmasAmtStrokes[n].Color = selected and C.Accent or C.Stroke
+    end
+end
+
+for _, n in ipairs(XMAS_AMOUNTS) do
+    local cost = XMAS_COSTS[n] or 0
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1 / #XMAS_AMOUNTS, -3, 1, 0)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 12
+    btn.Text = string.format("%dx  (%s)", n, formatNum(cost))
+    btn.Parent = XmasAmtRow
+    addCorner(btn, 6)
+    XmasAmtButtons[n] = btn
+    XmasAmtStrokes[n] = addStroke(btn, C.Stroke, 1)
+
+    trackConn(btn.MouseButton1Click:Connect(function()
+        Config.XmasSummonAmount = n
+        paintXmasAmtButtons()
+        saveLobbyConfig()
+        addLog("Xmas summon amount -> " .. tostring(n) .. "x")
+    end))
+end
+paintXmasAmtButtons()
+
+Hub.UIControls.XmasSummonAmount = {
+    SetValue = function(v)
+        if XMAS_COSTS[v] then
+            Config.XmasSummonAmount = v
+            paintXmasAmtButtons()
+        end
+    end,
+}
+
+Hub.UIControls.XmasFallbackSingle = addCheckRow(XmasCtrlCard, "Drop to 1x if low Cookies", Config.XmasFallbackSingle, function(state)
+    Config.XmasFallbackSingle = state
+    saveLobbyConfig()
+end, C.Accent)
+
+local XmasManualRow = Instance.new("Frame")
+XmasManualRow.Size = UDim2.new(1, 0, 0, 32)
+XmasManualRow.BackgroundTransparency = 1
+XmasManualRow.Parent = XmasCtrlCard
+
+local XmasManualLay = Instance.new("UIListLayout")
+XmasManualLay.FillDirection = Enum.FillDirection.Horizontal
+XmasManualLay.Padding = UDim.new(0, 6)
+XmasManualLay.Parent = XmasManualRow
+
+for _, n in ipairs(XMAS_AMOUNTS) do
+    local mb = Instance.new("TextButton")
+    mb.Size = UDim2.new(1 / #XMAS_AMOUNTS, -3, 1, 0)
+    mb.BackgroundColor3 = (n == XMAS_AMOUNTS[#XMAS_AMOUNTS]) and Color3.fromRGB(28, 102, 72) or C.Row
+    mb.Font = Enum.Font.GothamBold
+    mb.TextSize = 11
+    mb.TextColor3 = Color3.new(1, 1, 1)
+    mb.Text = "Roll " .. tostring(n) .. "x Now"
+    mb.Parent = XmasManualRow
+    addCorner(mb, 6)
+    addStroke(mb, (n == XMAS_AMOUNTS[#XMAS_AMOUNTS]) and C.Green or C.Stroke, 1)
+    trackConn(mb.MouseButton1Click:Connect(function()
+        spawnTracked(function()
+            performChristmasSummon(n, false)
+        end)
+    end))
+end
+
+-- Christmas Banner Card
+local XmasBannerCard = createCard(XmasPage, "Christmas Banner")
+local XmasBannerTop = Instance.new("Frame")
+XmasBannerTop.Size = UDim2.new(1, 0, 0, 16)
+XmasBannerTop.BackgroundTransparency = 1
+XmasBannerTop.Parent = XmasBannerCard
+
+local XmasLuckLbl = Instance.new("TextLabel")
+XmasLuckLbl.Size = UDim2.new(0.5, 0, 1, 0)
+XmasLuckLbl.BackgroundTransparency = 1
+XmasLuckLbl.Font = Enum.Font.GothamSemibold
+XmasLuckLbl.TextSize = 11
+XmasLuckLbl.TextColor3 = C.Green
+XmasLuckLbl.TextXAlignment = Enum.TextXAlignment.Left
+XmasLuckLbl.Text = "Luck: 1x"
+XmasLuckLbl.Parent = XmasBannerTop
+
+local XmasSpentLbl = Instance.new("TextLabel")
+XmasSpentLbl.Size = UDim2.new(0.5, 0, 1, 0)
+XmasSpentLbl.Position = UDim2.new(0.5, 0, 0, 0)
+XmasSpentLbl.BackgroundTransparency = 1
+XmasSpentLbl.Font = Enum.Font.GothamSemibold
+XmasSpentLbl.TextSize = 11
+XmasSpentLbl.TextColor3 = C.Sub
+XmasSpentLbl.TextXAlignment = Enum.TextXAlignment.Right
+XmasSpentLbl.Text = "Spent: 0"
+XmasSpentLbl.Parent = XmasBannerTop
+
+local XmasBannerRows = {}
+for _, u in ipairs(XMAS_UNITS) do
+    local rName = getUnitRarity(u.Unit)
+    local col = RARITY_COLORS[rName] or C.Sub
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 26)
+    row.BackgroundColor3 = C.Row
+    row.BorderSizePixel = 0
+    row.Parent = XmasBannerCard
+    addCorner(row, 6)
+    addStroke(row, C.Stroke, 1)
+
+    local dot = Instance.new("Frame")
+    dot.Size = UDim2.fromOffset(6, 6)
+    dot.Position = UDim2.fromOffset(9, 10)
+    dot.BackgroundColor3 = col
+    dot.BorderSizePixel = 0
+    dot.Parent = row
+    addCorner(dot, 3)
+
+    local nameLbl = Instance.new("TextLabel")
+    nameLbl.Size = UDim2.new(1, -90, 1, 0)
+    nameLbl.Position = UDim2.fromOffset(22, 0)
+    nameLbl.BackgroundTransparency = 1
+    nameLbl.Font = Enum.Font.GothamSemibold
+    nameLbl.TextSize = 11
+    nameLbl.TextColor3 = C.Text
+    nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+    nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    nameLbl.Text = u.Unit .. "  [" .. rName .. "]"
+    nameLbl.Parent = row
+
+    local pctLbl = Instance.new("TextLabel")
+    pctLbl.Size = UDim2.fromOffset(60, 18)
+    pctLbl.Position = UDim2.new(1, -66, 0.5, -9)
+    pctLbl.BackgroundColor3 = C.Bg
+    pctLbl.Font = Enum.Font.GothamBold
+    pctLbl.TextSize = 10
+    pctLbl.TextColor3 = col
+    pctLbl.Text = (u.Chance < 0.1 and string.format("%.3f%%", u.Chance)) or (u.Chance < 1 and string.format("%.2f%%", u.Chance)) or string.format("%g%%", u.Chance)
+    pctLbl.Parent = row
+    addCorner(pctLbl, 4)
+
+    XmasBannerRows[u.Unit] = { lbl = pctLbl, base = u.Chance }
+end
+
+-- ==================== TAB 3: AUTO-SELL (AUTO-DELETE) ====================
 local SellPage = UI.Pages["Auto-Sell"]
 local SellCard = createCard(SellPage, "Server Auto-Sell on Summon")
 
@@ -2258,8 +2689,34 @@ uiRefreshAll = function()
     PityText.Text = string.format("%s Pity: %d / %d", PITY_RARITY, pity, PITY_MAX)
     PityFill.Size = UDim2.new(pity / PITY_MAX, 0, 1, 0)
 
-    StatusDot.BackgroundColor3 = Hub.Summoning and C.Amber or (Config.AutoSummon and C.Green or C.Muted)
-    MiniPill.Text = string.format("$%s  |  %d/%d  |  %s", formatNum(tokens), pity, PITY_MAX, Config.AutoSummon and "ON" or "IDLE")
+    StatusDot.BackgroundColor3 = (Hub.Summoning or Hub.XmasSummoning) and C.Amber or ((Config.AutoSummon or Config.XmasAutoSummon) and C.Green or C.Muted)
+    if Hub.ActiveTab == "Christmas" then
+        local cookies = getCookies(data)
+        MiniPill.Text = string.format("Cookies %s  |  %s", formatNum(cookies), Config.XmasAutoSummon and "XMAS ON" or "IDLE")
+    else
+        MiniPill.Text = string.format("$%s  |  %d/%d  |  %s", formatNum(tokens), pity, PITY_MAX, Config.AutoSummon and "ON" or "IDLE")
+    end
+
+    if XmasCookiesValLbl then
+        local cookies = getCookies(data)
+        XmasCookiesValLbl.Text = formatNum(cookies)
+        XmasStorageValLbl.Text = maxStor > 0 and (tostring(curStor) .. "/" .. tostring(maxStor)) or tostring(curStor)
+        XmasStorageValLbl.TextColor3 = (maxStor > 0 and curStor >= maxStor and #getActiveAutoDeleteList() == 0) and C.Red or C.Text
+        XmasPullsValLbl.Text = tostring(Hub.XmasSessionPulls)
+        local lck = tonumber(Hub.XmasLuck) or 1
+        XmasLuckLbl.Text = (math.abs(lck - math.floor(lck)) < 0.01) and string.format("Luck: %dx", math.floor(lck + 0.5)) or string.format("Luck: %.1fx", lck)
+        XmasSpentLbl.Text = "Spent: " .. formatNum(Hub.XmasSessionSpent)
+        for uName, info in pairs(XmasBannerRows) do
+            local ch = (Hub.XmasChances and Hub.XmasChances[uName]) or info.base
+            if ch < 0.1 then
+                info.lbl.Text = string.format("%.3f%%", ch)
+            elseif ch < 1 then
+                info.lbl.Text = string.format("%.2f%%", ch)
+            else
+                info.lbl.Text = string.format("%.2f%%", ch):gsub("%.00%%$", "%%")
+            end
+        end
+    end
 
     local utc = os.date("!*t")
     TimerLbl.Text = string.format("Resets %02d:%02d", 59 - utc.min, 59 - utc.sec)
@@ -2340,7 +2797,8 @@ end)
 -- Initial Data Pull & Background Loop
 spawnTracked(function()
     pcall(refreshBannerFromServer)
-    addLog(string.format("Ready (%s | Tokens: $%s | Auto-Summon: %s)", ACCOUNT_NAME, formatNum(getTokens()), Config.AutoSummon and "ON" or "OFF"))
+    pcall(refreshXmasLuckCache)
+    addLog(string.format("Ready (%s | Tokens: $%s | Cookies: %s)", ACCOUNT_NAME, formatNum(getTokens()), formatNum(getCookies())))
     Hub.UIDirty = true
 
     pcall(function()
@@ -2375,6 +2833,7 @@ spawnTracked(function()
             lastBanner = os.clock()
             pcall(refreshBannerFromServer)
         end
+        pcall(refreshXmasLuckCache)
 
         if Config.AutoSummon and not Hub.Summoning then
             local elapsed = os.clock() - (Hub.LastSummonAt or 0)
@@ -2386,6 +2845,21 @@ spawnTracked(function()
                     if (os.clock() - (Hub.LastErrWarnAt or 0)) >= 15 then
                         Hub.LastErrWarnAt = os.clock()
                         addLog("Retry after error: " .. tostring(errCall))
+                    end
+                end
+            end
+        end
+
+        if Config.XmasAutoSummon and not Hub.XmasSummoning and not Hub.Summoning then
+            local elapsed = os.clock() - (Hub.LastXmasSummonAt or 0)
+            local waitNeeded = math.max(0.8, XMAS_COOLDOWN)
+            if elapsed >= waitNeeded then
+                local okCall, errCall = pcall(performChristmasSummon, Config.XmasSummonAmount, true)
+                if not okCall then
+                    Hub.XmasSummoning = false
+                    if (os.clock() - (Hub.LastXmasErrWarnAt or 0)) >= 15 then
+                        Hub.LastXmasErrWarnAt = os.clock()
+                        addLog("Xmas retry after error: " .. tostring(errCall))
                     end
                 end
             end
