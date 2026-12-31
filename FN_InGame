@@ -352,6 +352,11 @@ local Hub = {
     MatchEndActed = false,
     MatchEndedAt = 0,
     LastMatchEndActionAt = 0,
+    SelfVotedPlayAgain = false,
+    PlayAgainAttempts = 0,
+    OrigPlayAgainInvoke = nil,
+    PlayAgainInvokeWrapper = nil,
+    PlayAgainInvokeGuarded = nil,
     MatchStartTime = nil,
     VotedRound = false,
     LastVoteSignature = nil,
@@ -699,7 +704,7 @@ local function safeRequire(inst)
 end
 
 local TowersModule, EnchantsModule, GameModule, ChristmasEndlessModule, FormatterModule, TowerHeightModule, MiscModule, GameSpeedModule
-local VoteRemote, ModifierVoteRemote, SpeedRemote, CompletedRemote, PlayAgainRemote, LeaveRemote
+local VoteRemote, ModifierVoteRemote, SpeedRemote, CompletedRemote, PlayAgainFunc, PlayAgainRemote, PlayAgainVotesRemote, LeaveRemote
 local SummonTowerRemote, UpgradeRemote, TargetRemote, SellRemote, MaxPlacementRemote
 
 local function resolveGameDeps(maxWaitSec)
@@ -750,7 +755,13 @@ local function resolveGameDeps(maxWaitSec)
                 SpeedRemote = SpeedRemote or MainRemotes:FindFirstChild("Speed")
                 CompletedRemote = CompletedRemote or MainRemotes:FindFirstChild("Completed")
                 local PlayAgainObj = MainRemotes:FindFirstChild("PlayAgain")
-                PlayAgainRemote = PlayAgainRemote or (PlayAgainObj and (PlayAgainObj:FindFirstChild("Event") or (PlayAgainObj:IsA("RemoteEvent") and PlayAgainObj)))
+                if PlayAgainObj then
+                    if PlayAgainObj:IsA("RemoteFunction") then
+                        PlayAgainFunc = PlayAgainFunc or PlayAgainObj
+                    end
+                    PlayAgainRemote = PlayAgainRemote or (PlayAgainObj:FindFirstChild("Event") or (PlayAgainObj:IsA("RemoteEvent") and PlayAgainObj))
+                    PlayAgainVotesRemote = PlayAgainVotesRemote or PlayAgainObj:FindFirstChild("Votes")
+                end
                 LeaveRemote = LeaveRemote or MainRemotes:FindFirstChild("Leave")
             end
 
@@ -2258,16 +2269,86 @@ local function castModifierVote(choice, fromLoop)
     return false, tostring(err)
 end
 
-local function fireEndButton(btn)
-    if not btn then
+local function setCompletedVoteFlag(val)
+    local orig = Hub.OrigPlayAgainInvoke
+    if type(orig) == "function" and type(debug) == "table" and type(debug.getupvalue) == "function" and type(debug.setupvalue) == "function" then
+        local okG, cur = pcall(debug.getupvalue, orig, 1)
+        if okG and type(cur) == "boolean" then
+            pcall(debug.setupvalue, orig, 1, val == true)
+        end
+    end
+end
+
+local function isCompletedVoteFlagTrue()
+    local orig = Hub.OrigPlayAgainInvoke
+    if type(orig) == "function" and type(debug) == "table" and type(debug.getupvalue) == "function" then
+        local okG, cur = pcall(debug.getupvalue, orig, 1)
+        if okG and type(cur) == "boolean" then
+            return cur
+        end
+    end
+    return nil
+end
+
+local function ensurePlayAgainInvokeGuard()
+    if not PlayAgainFunc or not PlayAgainFunc:IsA("RemoteFunction") then
         return false
     end
-    if type(firesignal) == "function" then
-        pcall(firesignal, btn.MouseButton1Click)
-        pcall(firesignal, btn.Activated)
+    if not Hub.PlayAgainInvokeWrapper then
+        Hub.PlayAgainInvokeWrapper = function(...)
+            if isAlive() and Config.AutoEndEnabled then
+                if Config.AfterMatch == "Play Again" then
+                    setCompletedVoteFlag(true)
+                    return true
+                elseif Config.AfterMatch == "Return to Lobby" then
+                    setCompletedVoteFlag(false)
+                    return false
+                end
+            end
+            if type(Hub.OrigPlayAgainInvoke) == "function" then
+                return Hub.OrigPlayAgainInvoke(...)
+            end
+            return false
+        end
+    end
+
+    local needsWrap = (Hub.PlayAgainInvokeGuarded ~= PlayAgainFunc)
+    if type(getcallbackvalue) == "function" then
+        local okC, curCb = pcall(getcallbackvalue, PlayAgainFunc, "OnClientInvoke")
+        if okC and curCb ~= Hub.PlayAgainInvokeWrapper then
+            if type(curCb) == "function" then
+                Hub.OrigPlayAgainInvoke = curCb
+            end
+            needsWrap = true
+        end
+    end
+
+    if needsWrap then
+        local okSet = pcall(function()
+            PlayAgainFunc.OnClientInvoke = Hub.PlayAgainInvokeWrapper
+        end)
+        if okSet then
+            Hub.PlayAgainInvokeGuarded = PlayAgainFunc
+            if Config.AutoEndEnabled and Config.AfterMatch == "Play Again" then
+                setCompletedVoteFlag(true)
+            end
+            return true
+        end
+        return false
+    end
+    return true
+end
+
+local function fireEndButton(btn)
+    if not btn or type(firesignal) ~= "function" then
+        return false
+    end
+    local okClick = pcall(firesignal, btn.MouseButton1Click)
+    if okClick then
         return true
     end
-    return false
+    local okAct = pcall(firesignal, btn.Activated)
+    return okAct == true
 end
 
 local function triggerMatchEndAction(immediate)
@@ -2284,6 +2365,14 @@ local function triggerMatchEndAction(immediate)
         addLog("Match ended — recording stopped.")
     end
 
+    -- Guard OnClientInvoke immediately so server can never read stale v1=false during delay/race
+    ensurePlayAgainInvokeGuard()
+    if Config.AutoEndEnabled and Config.AfterMatch == "Play Again" then
+        setCompletedVoteFlag(true)
+    elseif Config.AutoEndEnabled and Config.AfterMatch == "Return to Lobby" then
+        setCompletedVoteFlag(false)
+    end
+
     spawnTracked(function()
         local activeEndAction = (Config.AutoEndEnabled and Config.AfterMatch ~= "None" and Config.AfterMatch ~= "Off")
         local delaySec = immediate and 0 or (tonumber(Config.EndDelaySec) or 0)
@@ -2292,23 +2381,55 @@ local function triggerMatchEndAction(immediate)
         end
         if delaySec > 0 then
             task.wait(delaySec)
+        elseif not immediate and Config.AfterMatch == "Play Again" then
+            -- Let Completed.Client's OnClientEvent finish playingAgain(false, true) first so it cannot clobber v1 back to false
+            local pgWait = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            local compWait = pgWait and pgWait:FindFirstChild("Completed")
+            local paWait = compWait and compWait:FindFirstChild("PlayAgain")
+            local settleEnd = os.clock() + 0.25
+            while isAlive() and Hub.MatchEnded and os.clock() < settleEnd do
+                if paWait and paWait:IsA("GuiObject") and paWait.Visible then
+                    task.wait(0.05)
+                    break
+                end
+                task.wait(0.03)
+            end
         end
 
         if isAlive() and Hub.MatchEnded and Config.AutoEndEnabled and Config.AfterMatch ~= "None" and Config.AfterMatch ~= "Off" then
             armTeleportReloadIfEnabled(true)
             resolveGameDeps(0)
+            ensurePlayAgainInvokeGuard()
             local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
             local completedGui = pg and pg:FindFirstChild("Completed")
             local paFrame = completedGui and completedGui:FindFirstChild("PlayAgain")
             local endless = isEndlessMatch()
 
             if Config.AfterMatch == "Play Again" then
-                local firedBtn = paFrame and paFrame:FindFirstChild("Yes") and fireEndButton(paFrame.Yes)
-                if PlayAgainRemote and not firedBtn then
-                    pcall(PlayAgainRemote.FireServer, PlayAgainRemote, true)
+                Hub.PlayAgainAttempts = (Hub.PlayAgainAttempts or 0) + 1
+                setCompletedVoteFlag(true)
+
+                if not Hub.SelfVotedPlayAgain then
+                    local yesBtn = paFrame and paFrame:FindFirstChild("Yes")
+                    local firedBtn = yesBtn and fireEndButton(yesBtn) or false
+                    local waitVoteEnd = os.clock() + 0.30
+                    while isAlive() and Hub.MatchEnded and Config.AfterMatch == "Play Again" and not Hub.SelfVotedPlayAgain and os.clock() < waitVoteEnd do
+                        task.wait(0.05)
+                    end
+
+                    -- Verify Completed.Client accepted the click AND server recorded vote; fall back to direct Event:FireServer(true)
+                    local flagState = isCompletedVoteFlagTrue()
+                    local btnDimmed = (yesBtn and yesBtn:IsA("ImageButton") and yesBtn.ImageTransparency > 0.05) or false
+                    if (not firedBtn) or (flagState == false) or btnDimmed or (Hub.PlayAgainAttempts >= 2) or (not Hub.SelfVotedPlayAgain) then
+                        setCompletedVoteFlag(true)
+                        if PlayAgainRemote and PlayAgainRemote:IsA("RemoteEvent") then
+                            pcall(PlayAgainRemote.FireServer, PlayAgainRemote, true)
+                        end
+                    end
+                    addLog(string.format("Voted Play Again%s (try #%d%s).", endless and " (Endless)" or "", Hub.PlayAgainAttempts, Hub.SelfVotedPlayAgain and ", confirmed" or ""))
                 end
-                addLog("Clicked Play Again" .. (endless and " (Endless)." or "."))
             elseif Config.AfterMatch == "Return to Lobby" then
+                setCompletedVoteFlag(false)
                 if paFrame then
                     fireEndButton(paFrame:FindFirstChild("No"))
                 end
@@ -2335,12 +2456,14 @@ local function triggerMatchEndAction(immediate)
             Hub.MatchEndActed = false
         end
 
-        task.wait(0.8)
+        task.wait(0.45)
         Hub.MatchEndHandling = false
     end)
 end
 
 local function bindGameRemotes()
+    ensurePlayAgainInvokeGuard()
+
     if VoteRemote and VoteRemote:IsA("RemoteEvent") and not Hub.BoundRemotes[VoteRemote] then
         Hub.BoundRemotes[VoteRemote] = true
         trackConn(VoteRemote.OnClientEvent:Connect(function(arg1)
@@ -2369,6 +2492,26 @@ local function bindGameRemotes()
         end))
     end
 
+    if PlayAgainVotesRemote and PlayAgainVotesRemote:IsA("RemoteEvent") and not Hub.BoundRemotes[PlayAgainVotesRemote] then
+        Hub.BoundRemotes[PlayAgainVotesRemote] = true
+        trackConn(PlayAgainVotesRemote.OnClientEvent:Connect(function(payload)
+            if not isAlive() or type(payload) ~= "table" then
+                return
+            end
+            local foundSelf = false
+            local myId = LocalPlayer and LocalPlayer.UserId
+            if myId and type(payload.Voters) == "table" then
+                for _, uid in ipairs(payload.Voters) do
+                    if tonumber(uid) == myId or tostring(uid) == tostring(myId) then
+                        foundSelf = true
+                        break
+                    end
+                end
+            end
+            Hub.SelfVotedPlayAgain = foundSelf
+        end))
+    end
+
     if CompletedRemote and CompletedRemote:IsA("RemoteEvent") and not Hub.BoundRemotes[CompletedRemote] then
         Hub.BoundRemotes[CompletedRemote] = true
         trackConn(CompletedRemote.OnClientEvent:Connect(function(statusArg)
@@ -2376,7 +2519,18 @@ local function bindGameRemotes()
                 return
             end
             if statusArg == true or statusArg == false then
+                Hub.SelfVotedPlayAgain = false
+                Hub.PlayAgainAttempts = 0
+                ensurePlayAgainInvokeGuard()
+                if Config.AutoEndEnabled and Config.AfterMatch == "Play Again" then
+                    setCompletedVoteFlag(true)
+                end
                 triggerMatchEndAction(false)
+            elseif statusArg == "Waiting" then
+                ensurePlayAgainInvokeGuard()
+                if Config.AutoEndEnabled and Config.AfterMatch == "Play Again" then
+                    setCompletedVoteFlag(true)
+                end
             end
         end))
     end
@@ -3692,6 +3846,12 @@ Hub.UIControls.AutoEndEnabled = addCheckRow(EndCard, "Auto End", Config.AutoEndE
     saveInGameConfig()
     addLog("Auto End -> " .. (state and Config.AfterMatch or "Off"))
     Hub.MatchEndActed = false
+    ensurePlayAgainInvokeGuard()
+    if state and Config.AfterMatch == "Play Again" then
+        setCompletedVoteFlag(true)
+    elseif state and Config.AfterMatch == "Return to Lobby" then
+        setCompletedVoteFlag(false)
+    end
     if state and Config.AfterMatch ~= "None" and Hub.MatchEnded and not Hub.MatchEndHandling then
         triggerMatchEndAction(true)
     end
@@ -3761,6 +3921,12 @@ do
         Config.AfterMatch = chosen
         saveInGameConfig()
         Hub.MatchEndActed = false
+        ensurePlayAgainInvokeGuard()
+        if Config.AutoEndEnabled and chosen == "Play Again" then
+            setCompletedVoteFlag(true)
+        elseif Config.AutoEndEnabled and chosen == "Return to Lobby" then
+            setCompletedVoteFlag(false)
+        end
         addLog("Action -> " .. chosen)
         if Config.AutoEndEnabled and chosen ~= "None" and Hub.MatchEnded and not Hub.MatchEndHandling then
             triggerMatchEndAction(true)
@@ -4142,6 +4308,22 @@ function Hub:Unload(opts)
         ENV.__ALT_TD_ACTIVE_NAMECALL_CB = nil
     end
 
+    if PlayAgainFunc and PlayAgainFunc:IsA("RemoteFunction") and Hub.PlayAgainInvokeWrapper then
+        local isOurs = true
+        if type(getcallbackvalue) == "function" then
+            local okC, curCb = pcall(getcallbackvalue, PlayAgainFunc, "OnClientInvoke")
+            if okC then
+                isOurs = (curCb == Hub.PlayAgainInvokeWrapper)
+            end
+        end
+        if isOurs then
+            pcall(function()
+                PlayAgainFunc.OnClientInvoke = Hub.OrigPlayAgainInvoke
+            end)
+        end
+    end
+    Hub.PlayAgainInvokeGuarded = nil
+
     for _, conn in ipairs(self.Connections) do
         pcall(function() conn:Disconnect() end)
     end
@@ -4231,6 +4413,8 @@ spawnTracked(function()
             local completedGui = pg and pg:FindFirstChild("Completed")
             local playAgainFrame = completedGui and completedGui:FindFirstChild("PlayAgain")
             local endVisible = (playAgainFrame and playAgainFrame:IsA("GuiObject") and playAgainFrame.Visible == true)
+            local tpFrame = completedGui and completedGui:FindFirstChild("Teleporting")
+            local tpVisible = (tpFrame and tpFrame:IsA("GuiObject") and tpFrame.Visible == true)
 
             -- Keep AutoRejoinClient idle timer alive when AntiAFK is ON
             if Config.AntiAFK and (os.clock() - lastAfkPulse) >= 90 then
@@ -4246,12 +4430,19 @@ spawnTracked(function()
                 if not Hub.MatchEnded then
                     Hub.MatchEndedAt = os.clock()
                 end
+                if Config.AutoEndEnabled and Config.AfterMatch == "Play Again" then
+                    ensurePlayAgainInvokeGuard()
+                    setCompletedVoteFlag(true)
+                end
                 if Config.AutoEndEnabled and Config.AfterMatch ~= "None" and Config.AfterMatch ~= "Off" and not Hub.MatchEndHandling then
+                    local retrySec = (Config.AfterMatch == "Play Again" and not Hub.SelfVotedPlayAgain) and 2.0 or 4.5
                     if not Hub.MatchEndActed then
                         triggerMatchEndAction(false)
-                    elseif (os.clock() - (Hub.LastMatchEndActionAt or 0)) >= 5.5 then
-                        Hub.MatchEndActed = false
-                        triggerMatchEndAction(true)
+                    elseif (not tpVisible) and (os.clock() - (Hub.LastMatchEndActionAt or 0)) >= retrySec then
+                        if Config.AfterMatch ~= "Play Again" or not Hub.SelfVotedPlayAgain then
+                            Hub.MatchEndActed = false
+                            triggerMatchEndAction(true)
+                        end
                     end
                 else
                     Hub.MatchEnded = true
@@ -4264,6 +4455,8 @@ spawnTracked(function()
                 wasActiveMatch = false
                 Hub.MatchEnded = false
                 Hub.MatchEndActed = false
+                Hub.SelfVotedPlayAgain = false
+                Hub.PlayAgainAttempts = 0
                 Hub.MatchStartTime = nil
                 Hub.VotedRound = false
                 Hub.LastVoteSignature = nil
@@ -4292,6 +4485,8 @@ spawnTracked(function()
                 wasActiveMatch = false
                 Hub.MatchEnded = false
                 Hub.MatchEndActed = false
+                Hub.SelfVotedPlayAgain = false
+                Hub.PlayAgainAttempts = 0
                 Hub.MatchStartTime = nil
                 Hub.VotedRound = false
                 Hub.LastVoteSignature = nil
