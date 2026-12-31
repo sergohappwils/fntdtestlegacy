@@ -53,6 +53,9 @@ local HUB_DIR = "AltTD_Hub"
 local ACCOUNTS_DIR = HUB_DIR .. "/accounts"
 local MACRO_DIR = HUB_DIR .. "/Macros"
 local CACHE_DIR = HUB_DIR .. "/cache"
+local LOGS_DIR = HUB_DIR .. "/logs"
+local REPLAY_LOG_FILE = LOGS_DIR .. "/replay_" .. ACCOUNT_ID .. ".log"
+local SCRIPT_VERSION = "v2.1-replay-log"
 local SCRIPT_FILENAME = "FNTD_Alt_InGame.txt"
 local LOCAL_SCRIPT_PATHS = {
     "DecompilerHub/fntdscripts/" .. SCRIPT_FILENAME,
@@ -704,7 +707,7 @@ local function safeRequire(inst)
 end
 
 local TowersModule, EnchantsModule, GameModule, ChristmasEndlessModule, FormatterModule, TowerHeightModule, MiscModule, GameSpeedModule
-local VoteRemote, ModifierVoteRemote, SpeedRemote, CompletedRemote, PlayAgainFunc, PlayAgainRemote, PlayAgainVotesRemote, LeaveRemote
+local VoteRemote, ModifierVoteRemote, SpeedRemote, CompletedRemote, PlayAgainFunc, PlayAgainRemote, PlayAgainVotesRemote, LeaveRemote, AutoRejoinRemote
 local SummonTowerRemote, UpgradeRemote, TargetRemote, SellRemote, MaxPlacementRemote
 
 local function resolveGameDeps(maxWaitSec)
@@ -764,6 +767,8 @@ local function resolveGameDeps(maxWaitSec)
                 end
                 LeaveRemote = LeaveRemote or MainRemotes:FindFirstChild("Leave")
             end
+
+            AutoRejoinRemote = AutoRejoinRemote or RemotesFolder:FindFirstChild("AutoRejoin")
 
             if TowersRemotes then
                 SummonTowerRemote = SummonTowerRemote or TowersRemotes:FindFirstChild("SummonTower")
@@ -1057,6 +1062,60 @@ local function addLog(msg)
         table.remove(Hub.Logs, 1)
     end
     uiRefreshLogs()
+end
+
+local replayLogLastTrim = 0
+local function writeReplayLog(tag, detail)
+    pcall(function()
+        ensureDir(HUB_DIR)
+        ensureDir(LOGS_DIR)
+        local job = tostring(game.JobId or "")
+        local shortJob = (#job > 8) and job:sub(1, 8) or job
+        local wStr = "?"
+        local tStr = "?"
+        local eStr = "?"
+        local vf = ReplicatedStorage:FindFirstChild("Values")
+        if vf then
+            local w = vf:FindFirstChild("Wave")
+            local tw = vf:FindFirstChild("TotalWaves")
+            local ev = vf:FindFirstChild("Endless")
+            if w then wStr = tostring(w.Value) end
+            if tw then tStr = tostring(tw.Value) end
+            if ev then eStr = tostring(ev.Value) end
+        end
+        local line = string.format(
+            "[%s] [%s] [P:%d J:%s] [W:%s/%s E:%s] [%s] %s\n",
+            os.date("%Y-%m-%d %H:%M:%S"),
+            SCRIPT_VERSION,
+            game.PlaceId,
+            shortJob,
+            wStr,
+            tStr,
+            eStr,
+            tostring(tag),
+            tostring(detail or "")
+        )
+
+        local now = os.clock()
+        if (now - replayLogLastTrim) >= 30 then
+            replayLogLastTrim = now
+            local existing = safeReadFile(REPLAY_LOG_FILE)
+            if existing and #existing > 250000 and writefile then
+                writefile(REPLAY_LOG_FILE, existing:sub(-100000))
+            end
+        end
+
+        if type(appendfile) == "function" then
+            if isfile and not isfile(REPLAY_LOG_FILE) and writefile then
+                writefile(REPLAY_LOG_FILE, line)
+            else
+                appendfile(REPLAY_LOG_FILE, line)
+            end
+        elseif type(writefile) == "function" then
+            local prev = safeReadFile(REPLAY_LOG_FILE) or ""
+            writefile(REPLAY_LOG_FILE, prev .. line)
+        end
+    end)
 end
 
 local function copyTextToClipboard(text)
@@ -1454,10 +1513,21 @@ end
 
 -- Safe Single-Install __namecall Hook for clean SummonTower & Sell recording
 local function handleNamecall(self, method, args)
-    if not isAlive() or not Hub.Recording or Hub.Playing then
+    if not isAlive() or method ~= "FireServer" or typeof(self) ~= "Instance" then
         return
     end
-    if method ~= "FireServer" or typeof(self) ~= "Instance" then
+    -- Read-only flight recorder for ANY game script firing Leave / PlayAgain / AutoRejoin
+    if (LeaveRemote and self == LeaveRemote)
+        or (PlayAgainRemote and self == PlayAgainRemote)
+        or (AutoRejoinRemote and self == AutoRejoinRemote)
+    then
+        local argParts = {}
+        for i = 1, math.min(3, #args) do
+            table.insert(argParts, tostring(args[i]))
+        end
+        writeReplayLog("CLIENT_REMOTE", self:GetFullName() .. "(" .. table.concat(argParts, ",") .. ")")
+    end
+    if not Hub.Recording or Hub.Playing then
         return
     end
     if self == SummonTowerRemote then
@@ -2296,26 +2366,33 @@ local function ensurePlayAgainInvokeGuard()
     end
     if not Hub.PlayAgainInvokeWrapper then
         Hub.PlayAgainInvokeWrapper = function(...)
+            local origV1 = isCompletedVoteFlagTrue()
             if isAlive() and Config.AutoEndEnabled then
                 if Config.AfterMatch == "Play Again" then
                     setCompletedVoteFlag(true)
+                    writeReplayLog("PA_INVOKE", string.format("ret=true why=AutoEnd:PlayAgain origV1=%s matchEnded=%s selfVoted=%s", tostring(origV1), tostring(Hub.MatchEnded), tostring(Hub.SelfVotedPlayAgain)))
                     return true
                 elseif Config.AfterMatch == "Return to Lobby" then
                     setCompletedVoteFlag(false)
+                    writeReplayLog("PA_INVOKE", string.format("ret=false why=AutoEnd:ReturnToLobby origV1=%s matchEnded=%s", tostring(origV1), tostring(Hub.MatchEnded)))
                     return false
                 end
             end
+            local ret = false
             if type(Hub.OrigPlayAgainInvoke) == "function" then
-                return Hub.OrigPlayAgainInvoke(...)
+                ret = Hub.OrigPlayAgainInvoke(...)
             end
-            return false
+            writeReplayLog("PA_INVOKE", string.format("ret=%s why=OrigFallback origV1=%s alive=%s autoEnd=%s after=%s", tostring(ret), tostring(origV1), tostring(isAlive()), tostring(Config.AutoEndEnabled), tostring(Config.AfterMatch)))
+            return ret
         end
     end
 
     local needsWrap = (Hub.PlayAgainInvokeGuarded ~= PlayAgainFunc)
+    local prevCbDesc = "unknown"
     if type(getcallbackvalue) == "function" then
         local okC, curCb = pcall(getcallbackvalue, PlayAgainFunc, "OnClientInvoke")
         if okC and curCb ~= Hub.PlayAgainInvokeWrapper then
+            prevCbDesc = type(curCb)
             if type(curCb) == "function" then
                 Hub.OrigPlayAgainInvoke = curCb
             end
@@ -2328,12 +2405,15 @@ local function ensurePlayAgainInvokeGuard()
             PlayAgainFunc.OnClientInvoke = Hub.PlayAgainInvokeWrapper
         end)
         if okSet then
+            local wasRewrap = (Hub.PlayAgainInvokeGuarded == PlayAgainFunc)
             Hub.PlayAgainInvokeGuarded = PlayAgainFunc
             if Config.AutoEndEnabled and Config.AfterMatch == "Play Again" then
                 setCompletedVoteFlag(true)
             end
+            writeReplayLog("PA_WRAP", string.format("rewrap=%s prev=%s hasOrig=%s origV1=%s", tostring(wasRewrap), prevCbDesc, tostring(type(Hub.OrigPlayAgainInvoke) == "function"), tostring(isCompletedVoteFlagTrue())))
             return true
         end
+        writeReplayLog("PA_WRAP_FAIL", "OnClientInvoke assignment failed")
         return false
     end
     return true
@@ -2407,10 +2487,14 @@ local function triggerMatchEndAction(immediate)
 
             if Config.AfterMatch == "Play Again" then
                 Hub.PlayAgainAttempts = (Hub.PlayAgainAttempts or 0) + 1
+                local flag0 = isCompletedVoteFlagTrue()
                 setCompletedVoteFlag(true)
 
                 if not Hub.SelfVotedPlayAgain then
                     local yesBtn = paFrame and paFrame:FindFirstChild("Yes")
+                    local yesVis = (yesBtn and yesBtn:IsA("GuiObject") and yesBtn.Visible) or false
+                    local yesAct = (yesBtn and yesBtn:IsA("GuiButton") and yesBtn.Active) or false
+                    local yesT0 = (yesBtn and yesBtn:IsA("ImageButton")) and math.floor(yesBtn.ImageTransparency * 100 + 0.5) / 100 or -1
                     local firedBtn = yesBtn and fireEndButton(yesBtn) or false
                     local waitVoteEnd = os.clock() + 0.30
                     while isAlive() and Hub.MatchEnded and Config.AfterMatch == "Play Again" and not Hub.SelfVotedPlayAgain and os.clock() < waitVoteEnd do
@@ -2418,17 +2502,30 @@ local function triggerMatchEndAction(immediate)
                     end
 
                     -- Verify Completed.Client accepted the click AND server recorded vote; fall back to direct Event:FireServer(true)
-                    local flagState = isCompletedVoteFlagTrue()
+                    local flag1 = isCompletedVoteFlagTrue()
+                    local yesT1 = (yesBtn and yesBtn:IsA("ImageButton")) and math.floor(yesBtn.ImageTransparency * 100 + 0.5) / 100 or -1
                     local btnDimmed = (yesBtn and yesBtn:IsA("ImageButton") and yesBtn.ImageTransparency > 0.05) or false
-                    if (not firedBtn) or (flagState == false) or btnDimmed or (Hub.PlayAgainAttempts >= 2) or (not Hub.SelfVotedPlayAgain) then
+                    local directFired = false
+                    if (not firedBtn) or (flag1 == false) or btnDimmed or (Hub.PlayAgainAttempts >= 2) or (not Hub.SelfVotedPlayAgain) then
                         setCompletedVoteFlag(true)
                         if PlayAgainRemote and PlayAgainRemote:IsA("RemoteEvent") then
-                            pcall(PlayAgainRemote.FireServer, PlayAgainRemote, true)
+                            directFired = pcall(PlayAgainRemote.FireServer, PlayAgainRemote, true)
                         end
                     end
+                    writeReplayLog("PA_ACTION", string.format(
+                        "try=%d imm=%s delay=%.1f yesFound=%s vis=%s act=%s t0=%.2f t1=%.2f firedBtn=%s flag0=%s flag1=%s selfVoted=%s direct=%s paRemote=%s paFunc=%s",
+                        Hub.PlayAgainAttempts, tostring(immediate == true), delaySec,
+                        tostring(yesBtn ~= nil), tostring(yesVis), tostring(yesAct),
+                        yesT0, yesT1, tostring(firedBtn), tostring(flag0), tostring(flag1),
+                        tostring(Hub.SelfVotedPlayAgain), tostring(directFired),
+                        tostring(PlayAgainRemote ~= nil), tostring(PlayAgainFunc ~= nil)
+                    ))
                     addLog(string.format("Voted Play Again%s (try #%d%s).", endless and " (Endless)" or "", Hub.PlayAgainAttempts, Hub.SelfVotedPlayAgain and ", confirmed" or ""))
+                else
+                    writeReplayLog("PA_ACTION", string.format("try=%d SKIPPED (already selfVoted=true)", Hub.PlayAgainAttempts))
                 end
             elseif Config.AfterMatch == "Return to Lobby" then
+                writeReplayLog("LEAVE_BRANCH", string.format("imm=%s endless=%s delay=%.1f", tostring(immediate == true), tostring(endless), delaySec))
                 setCompletedVoteFlag(false)
                 if paFrame then
                     fireEndButton(paFrame:FindFirstChild("No"))
@@ -2500,15 +2597,35 @@ local function bindGameRemotes()
             end
             local foundSelf = false
             local myId = LocalPlayer and LocalPlayer.UserId
+            local voterStrs = {}
             if myId and type(payload.Voters) == "table" then
                 for _, uid in ipairs(payload.Voters) do
+                    table.insert(voterStrs, tostring(uid))
                     if tonumber(uid) == myId or tostring(uid) == tostring(myId) then
                         foundSelf = true
-                        break
                     end
                 end
             end
             Hub.SelfVotedPlayAgain = foundSelf
+            writeReplayLog("PA_VOTES", string.format("players=%s voters=[%s] selfVoted=%s", tostring(payload.Players), table.concat(voterStrs, ","), tostring(foundSelf)))
+        end))
+    end
+
+    if AutoRejoinRemote and AutoRejoinRemote:IsA("RemoteEvent") and not Hub.BoundRemotes[AutoRejoinRemote] then
+        Hub.BoundRemotes[AutoRejoinRemote] = true
+        trackConn(AutoRejoinRemote.OnClientEvent:Connect(function(arg1, arg2)
+            if not isAlive() then return end
+            writeReplayLog("AUTOREJOIN_EVT", string.format("arg1=%s arg2=%s", tostring(arg1), tostring(arg2)))
+        end))
+    end
+
+    local pgObs = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local noObs = pgObs and pgObs:FindFirstChild("Completed") and pgObs.Completed:FindFirstChild("PlayAgain") and pgObs.Completed.PlayAgain:FindFirstChild("No")
+    if noObs and noObs:IsA("GuiButton") and not Hub.BoundRemotes[noObs] then
+        Hub.BoundRemotes[noObs] = true
+        trackConn(noObs.MouseButton1Click:Connect(function()
+            if not isAlive() then return end
+            writeReplayLog("NO_BTN_CLICKED", string.format("autoEnd=%s after=%s matchEnded=%s", tostring(Config.AutoEndEnabled), tostring(Config.AfterMatch), tostring(Hub.MatchEnded)))
         end))
     end
 
@@ -2518,6 +2635,18 @@ local function bindGameRemotes()
             if not isAlive() then
                 return
             end
+            local pgNow = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            local compNow = pgNow and pgNow:FindFirstChild("Completed")
+            local paNow = compNow and compNow:FindFirstChild("PlayAgain")
+            local tpNow = compNow and compNow:FindFirstChild("Teleporting")
+            writeReplayLog("COMPLETED_EVT", string.format(
+                "arg1=%s v1Before=%s autoEnd=%s after=%s delay=%.1f paVis=%s tpVis=%s",
+                tostring(statusArg), tostring(isCompletedVoteFlagTrue()),
+                tostring(Config.AutoEndEnabled), tostring(Config.AfterMatch),
+                tonumber(Config.EndDelaySec) or 0,
+                tostring(paNow and paNow:IsA("GuiObject") and paNow.Visible or false),
+                tostring(tpNow and tpNow:IsA("GuiObject") and tpNow.Visible or false)
+            ))
             if statusArg == true or statusArg == false then
                 Hub.SelfVotedPlayAgain = false
                 Hub.PlayAgainAttempts = 0
@@ -4234,6 +4363,57 @@ trackConn(ClearLogBtn.MouseButton1Click:Connect(function()
     uiRefreshLogs()
 end))
 
+local ReplayLogBtnRow = Instance.new("Frame")
+ReplayLogBtnRow.Size = UDim2.new(1, 0, 0, 26)
+ReplayLogBtnRow.BackgroundTransparency = 1
+ReplayLogBtnRow.Parent = LogCard
+
+local CopyReplayLogBtn = Instance.new("TextButton")
+CopyReplayLogBtn.Size = UDim2.new(0.5, -3, 1, 0)
+CopyReplayLogBtn.BackgroundColor3 = C.Row
+CopyReplayLogBtn.Font = Enum.Font.GothamBold
+CopyReplayLogBtn.TextSize = 10
+CopyReplayLogBtn.TextColor3 = C.Amber
+CopyReplayLogBtn.Text = "Copy Replay Log"
+CopyReplayLogBtn.Parent = ReplayLogBtnRow
+addCorner(CopyReplayLogBtn, 5)
+addStroke(CopyReplayLogBtn, C.Amber, 1)
+
+local ClearReplayLogBtn = Instance.new("TextButton")
+ClearReplayLogBtn.Size = UDim2.new(0.5, -3, 1, 0)
+ClearReplayLogBtn.Position = UDim2.new(0.5, 3, 0, 0)
+ClearReplayLogBtn.BackgroundColor3 = C.Row
+ClearReplayLogBtn.Font = Enum.Font.GothamBold
+ClearReplayLogBtn.TextSize = 10
+ClearReplayLogBtn.TextColor3 = C.Sub
+ClearReplayLogBtn.Text = "Clear Replay Log"
+ClearReplayLogBtn.Parent = ReplayLogBtnRow
+addCorner(ClearReplayLogBtn, 5)
+addStroke(ClearReplayLogBtn, C.Stroke, 1)
+
+trackConn(CopyReplayLogBtn.MouseButton1Click:Connect(function()
+    local raw = safeReadFile(REPLAY_LOG_FILE)
+    if raw and #raw > 0 then
+        if copyTextToClipboard(raw) then
+            addLog(string.format("Copied replay log (%d bytes).", #raw))
+        else
+            addLog("Clipboard unavailable. File: " .. REPLAY_LOG_FILE)
+        end
+    else
+        addLog("Replay log empty: " .. REPLAY_LOG_FILE)
+    end
+end))
+
+trackConn(ClearReplayLogBtn.MouseButton1Click:Connect(function()
+    if type(writefile) == "function" then
+        ensureDir(HUB_DIR)
+        ensureDir(LOGS_DIR)
+        pcall(writefile, REPLAY_LOG_FILE, "")
+        writeReplayLog("CLEARED", "cleared by user")
+        addLog("Cleared replay log.")
+    end
+end))
+
 uiRefreshLogs = function()
     if not isAlive() then
         return
@@ -4299,6 +4479,7 @@ function Hub:Unload(opts)
         return
     end
     local fromReload = type(opts) == "table" and opts.fromReload == true
+    writeReplayLog("UNLOAD", "fromReload=" .. tostring(fromReload))
     self.Alive = false
     self.Recording = false
     self.Playing = false
@@ -4363,7 +4544,9 @@ end))
 
 -- Anti-AFK (protects against Roblox 20m kick + game's AutoRejoinClient idle timer)
 trackConn(LocalPlayer.Idled:Connect(function()
-    if not isAlive() or not Config.AntiAFK then
+    if not isAlive() then return end
+    writeReplayLog("IDLED", "antiAfk=" .. tostring(Config.AntiAFK))
+    if not Config.AntiAFK then
         return
     end
     pcall(function()
@@ -4371,6 +4554,23 @@ trackConn(LocalPlayer.Idled:Connect(function()
         VirtualUser:ClickButton2(Vector2.new())
     end)
 end))
+
+-- Flight recorder: log EXACT Roblox teleport state & target PlaceId (Lobby vs Match vs Failed)
+trackConn(LocalPlayer.OnTeleport:Connect(function(state, placeId, spawnName)
+    writeReplayLog("ON_TELEPORT", string.format("state=%s placeId=%s spawn=%s matchEnded=%s after=%s autoEnd=%s selfVoted=%s", tostring(state and state.Name or state), tostring(placeId), tostring(spawnName), tostring(Hub.MatchEnded), tostring(Config.AfterMatch), tostring(Config.AutoEndEnabled), tostring(Hub.SelfVotedPlayAgain)))
+end))
+
+writeReplayLog("BOOT", string.format(
+    "user=%s(%s) autoEnd=%s after=%s delay=%.1f antiAfk=%s sync=%s autoPlay=%s idleAttr=%s caps(gcv=%s,suv=%s,fs=%s,af=%s)",
+    ACCOUNT_NAME, ACCOUNT_ID,
+    tostring(Config.AutoEndEnabled), tostring(Config.AfterMatch), tonumber(Config.EndDelaySec) or 0,
+    tostring(Config.AntiAFK), tostring(Config.SyncSettings), tostring(Config.AutoPlayMacro),
+    tostring(ReplicatedStorage:GetAttribute("AutoRejoinIdleSeconds")),
+    tostring(type(getcallbackvalue) == "function"),
+    tostring(type(debug) == "table" and type(debug.setupvalue) == "function"),
+    tostring(type(firesignal) == "function"),
+    tostring(type(appendfile) == "function")
+))
 
 trackConn(LocalPlayer.CharacterAdded:Connect(function()
     if not isAlive() then
@@ -4429,6 +4629,7 @@ spawnTracked(function()
             if endVisible then
                 if not Hub.MatchEnded then
                     Hub.MatchEndedAt = os.clock()
+                    writeReplayLog("GUI_END_SEEN", string.format("autoEnd=%s after=%s delay=%.1f tpVis=%s", tostring(Config.AutoEndEnabled), tostring(Config.AfterMatch), tonumber(Config.EndDelaySec) or 0, tostring(tpVisible)))
                 end
                 if Config.AutoEndEnabled and Config.AfterMatch == "Play Again" then
                     ensurePlayAgainInvokeGuard()
@@ -4449,9 +4650,19 @@ spawnTracked(function()
                 end
             end
 
+            if tpVisible and not Hub.TpVisLogged then
+                Hub.TpVisLogged = true
+                local paTp = playAgainFrame and playAgainFrame:FindFirstChild("Teleporting")
+                local paTpTxt = (paTp and paTp:IsA("TextLabel")) and paTp.Text or ""
+                writeReplayLog("GUI_TP_SEEN", string.format("paTpTxt=%q selfVoted=%s after=%s", paTpTxt, tostring(Hub.SelfVotedPlayAgain), tostring(Config.AfterMatch)))
+            elseif not tpVisible and Hub.TpVisLogged then
+                Hub.TpVisLogged = false
+            end
+
             -- Detect round reset (returning to Wave 0 voting OR in-place replay)
             local inPlaceRestart = (prevWave > 1 and curWave <= 1) or (prevWave == 1 and curWave == 1 and (os.clock() - (Hub.MatchEndedAt or 0)) >= 1.5)
             if Hub.MatchEnded and not endVisible and (curWave == 0 or inPlaceRestart) then
+                writeReplayLog("ROUND_RESET", string.format("prevW=%d curW=%d inPlace=%s", prevWave, curWave, tostring(inPlaceRestart)))
                 wasActiveMatch = false
                 Hub.MatchEnded = false
                 Hub.MatchEndActed = false
@@ -4548,6 +4759,7 @@ spawnTracked(function()
         end)
 
         if not okIter then
+            writeReplayLog("LOOP_ERR", tostring(errIter))
             addLog("Loop notice: " .. tostring(errIter))
         end
         task.wait(0.35)
